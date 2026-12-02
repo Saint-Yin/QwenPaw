@@ -27,11 +27,13 @@ import { useAgentDockUiStore } from "@/store/agentDockUiStore";
 import { useExecutionAuthorizationStore } from "@/store/executionAuthorizationStore";
 import { useFileProjectReviewStore } from "@/store/fileProjectReviewStore";
 import { useProjectSnapshotStore } from "@/store/projectSnapshotStore";
+import { useModelConfigStore } from "@/store/modelConfigStore";
 import { useDecisionFocusStore } from "@/store/decisionFocusStore";
 import { creatorTargetLabel } from "@/lib/creatorPresentation";
 import { showBackendFeedback } from "@/lib/creatorFeedback";
 import { pendingUserReviewOperations } from "@/lib/fileProjectReviewDecisions";
 import ExecutionAuthorizationCard from "./ExecutionAuthorizationCard";
+import ReplicaReviewCard from "@/components/creator/ReplicaReviewCard";
 import FileProjectReviewPanel, {
   reviewPendingUnits,
   reviewTrayLabel,
@@ -51,23 +53,17 @@ import i18n from "@/i18n";
 // height lives in the dock UI store and drives a flex-basis through a CSS var.
 const TRAY_MIN_HEIGHT = 120;
 const TRAY_KEYBOARD_STEP = 16;
-const FEED_MIN_HEIGHT = 120;
 
 function trayHeightBounds(section: HTMLElement) {
   const dock = section.closest<HTMLElement>("[data-agent-dock]");
   if (!dock || !dock.clientHeight) {
     return { min: TRAY_MIN_HEIGHT, max: Number.POSITIVE_INFINITY };
   }
-  // Only the dock's flex-growing child (the conversation feed) can give up
-  // space, so the ceiling is the tray's current height plus that slack.
-  let slack = 0;
-  for (const child of Array.from(dock.children)) {
-    if (child === section) continue;
-    if (Number.parseFloat(getComputedStyle(child).flexGrow) > 0) {
-      slack += child.getBoundingClientRect().height;
-    }
-  }
-  const max = section.getBoundingClientRect().height + slack - FEED_MIN_HEIGHT;
+  // Ceiling mirrors the CSS cap (dock height minus header/composer reserve).
+  // The old feed-slack formula locked the ceiling at the floor whenever the
+  // conversation was already squeezed to a sliver, so dragging could only
+  // shrink the tray, never grow it.
+  const max = dock.clientHeight - 280;
   return { min: TRAY_MIN_HEIGHT, max: Math.max(TRAY_MIN_HEIGHT, max) };
 }
 
@@ -87,12 +83,19 @@ type TrayItem =
       kind: "review";
       label: string;
       review: FileProjectReviewRecord;
+    }
+  | {
+      key: string;
+      kind: "replica";
+      label: string;
+      replicaKind: "person" | "background";
     };
 
 function trayItemsOf(
   pendingAuths: ExecutionAuthorizationView[],
   pendingReviews: FileProjectReviewRecord[],
   project: ProjectDocument | null,
+  includeReplica: boolean,
 ): TrayItem[] {
   return [
     // Blocking items always come first, then reviews (keeping backend order).
@@ -111,6 +114,34 @@ function trayItemsOf(
       label: reviewTrayLabel(review),
       review,
     })),
+    // Replica replacement reviews: person mapping and background choice are
+    // separate review units, pinned whenever the project runs the replica
+    // pipeline (template-backed or template-free). Editing-scenario projects
+    // get them too: the Agent may decide replica orchestration for them, and
+    // the review surface must exist before the run stamps its mark.
+    ...(includeReplica &&
+    project &&
+    (project.settings.replica_template_id ||
+      project.settings.replica_adhoc ||
+      project.scenario === "video_edit") &&
+    Object.values(project.assets.source_versions_by_id).some(
+      (version) => version.media_kind === "video",
+    )
+      ? ([
+          {
+            key: "replica:person",
+            kind: "replica",
+            label: i18n.t("persons.reviewPerson"),
+            replicaKind: "person",
+          },
+          {
+            key: "replica:background",
+            kind: "replica",
+            label: i18n.t("persons.reviewBackground"),
+            replicaKind: "background",
+          },
+        ] as TrayItem[])
+      : []),
   ];
 }
 
@@ -130,6 +161,15 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const project = useProjectSnapshotStore((state) =>
     state.projectId === projectId ? state.project : null,
   );
+  // YOLO (media_review=auto_approve) auto-passes every gate; replacement
+  // reviews only steer the NEXT run there, so they are pure noise and hidden.
+  const modelConfig = useModelConfigStore((state) => state.config);
+  const refreshModelConfig = useModelConfigStore((state) => state.refresh);
+  useEffect(() => {
+    if (modelConfig === null) void refreshModelConfig();
+  }, [modelConfig, refreshModelConfig]);
+  const includeReplicaReviews =
+    modelConfig?.mediaReview?.mode !== "auto_approve";
   const collapsed = useAgentDockUiStore((state) => state.decisionTrayCollapsed);
   const setCollapsed = useAgentDockUiStore(
     (state) => state.setDecisionTrayCollapsed,
@@ -153,7 +193,12 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const blockingReviewIds = useDecisionFocusStore((state) => state.reviewIds);
   const focusNonce = useDecisionFocusStore((state) => state.nonce);
   const items = useMemo(() => {
-    const all = trayItemsOf(pendingAuths, pendingReviews, project);
+    const all = trayItemsOf(
+      pendingAuths,
+      pendingReviews,
+      project,
+      includeReplicaReviews,
+    );
     if (blockingReviewIds.length === 0) return all;
     const priority = new Set(blockingReviewIds);
     const blocking = all.filter(
@@ -169,7 +214,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
           !(item.kind === "review" && priority.has(item.review.review_id)),
       ),
     ];
-  }, [blockingReviewIds, pendingAuths, pendingReviews, project]);
+  }, [blockingReviewIds, includeReplicaReviews, pendingAuths, pendingReviews, project]);
   const urgent = pendingAuths.length > 0;
 
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -224,6 +269,13 @@ function DecisionTray({ projectId }: { projectId: string }) {
 
   const [filter, setFilter] = useState<"all" | "auth" | "review">("all");
   const [listMode, setListMode] = useState(false);
+  const [listTouched, setListTouched] = useState(false);
+  const replicaPresent = items.some((item) => item.kind === "replica");
+  // Replica reviews are two tall cards: show them stacked by default so both
+  // replacement plans are reviewable without paging through the stack.
+  useEffect(() => {
+    if (replicaPresent && !listTouched) setListMode(true);
+  }, [replicaPresent, listTouched]);
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const [flash, setFlash] = useState(false);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -284,7 +336,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
       filter === "all"
         ? items
         : items.filter((item) =>
-            filter === "auth" ? item.kind === "auth" : item.kind === "review",
+            filter === "auth" ? item.kind === "auth" : item.kind !== "auth",
           ),
     [filter, items],
   );
@@ -393,6 +445,12 @@ function DecisionTray({ projectId }: { projectId: string }) {
         authorization={item.authorization}
         project={project}
       />
+    ) : item.kind === "replica" ? (
+      <ReplicaReviewCard
+        projectId={projectId}
+        project={project!}
+        variant={item.replicaKind}
+      />
     ) : (
       <FileProjectReviewPanel projectId={projectId} review={item.review} />
     );
@@ -406,6 +464,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
       data-decision-tray-urgent={urgent ? "true" : undefined}
       data-decision-tray-collapsed={collapsed ? "true" : undefined}
       data-decision-tray-focused={focused?.key}
+      data-decision-tray-replica={replicaPresent ? "true" : undefined}
       className={`border-t border-[var(--color-border)] ${
         urgent && collapsed
           ? "bg-[var(--color-warning-soft)]"
@@ -534,7 +593,10 @@ function DecisionTray({ projectId }: { projectId: string }) {
               <span className="flex-1" />
               <button
                 type="button"
-                onClick={() => setListMode((mode) => !mode)}
+                onClick={() => {
+                  setListTouched(true);
+                  setListMode((mode) => !mode);
+                }}
                 className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--color-text-tertiary)] hover:text-[var(--color-accent)]"
                 title={
                   listMode
