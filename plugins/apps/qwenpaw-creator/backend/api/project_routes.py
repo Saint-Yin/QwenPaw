@@ -668,6 +668,47 @@ async def run_project_replica(
     )
 
 
+@router.post("/{project_id}/replica/prompt-classify")
+async def classify_replica_prompt(
+    project_id: str,
+    services: CreatorFileServices = Depends(project_file_services),
+):
+    """LLM judgement persisted to settings so the tray reads a flag.
+
+    The replica pipeline already resolves the prompt (self-mapped detection +
+    filename→ordinal resolution) at run time; this route exposes the same
+    judgement before a run so the frontend decision tray can hide the
+    targeted-replacement panel without any client-side regex.
+    """
+    from services.media_files.video_replica import _resolve_prompt_mapping
+
+    snapshot = await asyncio.to_thread(services.projects.read, project_id)
+    # 与复刻管线同序：图N = 上传顺序（created_at 升序，version_id 断平），
+    # 不能依赖 map 的哈希序。
+    image_versions = [
+        version
+        for version in sorted(
+            snapshot.project.assets.source_versions_by_id.values(),
+            key=lambda item: (item.created_at or "", item.version_id),
+        )
+        if version.media_kind == "image"
+        and not version.logical_asset_id.startswith("person-")
+    ]
+    names = [version.name or "" for version in image_versions]
+    resolved, self_mapped = await _resolve_prompt_mapping(
+        snapshot.project.description or "", len(image_versions), names,
+    )
+    candidate = snapshot.project.model_dump(mode="json")
+    candidate["settings"]["replica_self_mapped"] = bool(self_mapped)
+    await services.commit_candidate(
+        base=snapshot,
+        candidate=candidate,
+        origin="frontend_edit",
+        review_policy="auto_fix",
+    )
+    return {"selfMapped": bool(self_mapped), "resolvedPrompt": resolved}
+
+
 @router.post("/{project_id}/persons/analyze")
 async def analyze_project_persons(
     project_id: str,
@@ -675,6 +716,8 @@ async def analyze_project_persons(
 ):
     from services.media_files.person_extract import analyze_persons
 
+    # 是否提取由 Agent 调度（系统提示：自配对 prompt 时不调 persons_analyze）；
+    # 路由不做正则拦截，避免与管线内的 LLM 判定机制不一致。
     persons = await analyze_persons(services, project_id)
     return {"persons": persons}
 
@@ -687,9 +730,17 @@ async def select_project_persons(
 ):
     snapshot = await asyncio.to_thread(services.projects.read, project_id)
     known = {p.version_id for p in snapshot.project.settings.persons}
+    # 用户上传的参考图也可以作为“被替换方”的身份锚点：管线里定向人物图
+    # 接受任意图片字节，这里放开校验让面板能把上传图选进被替换列表。
+    known |= {
+        version.version_id
+        for version in snapshot.project.assets.source_versions_by_id.values()
+        if version.media_kind == "image"
+        and not version.logical_asset_id.startswith("person-")
+    }
     for item in request.selections:
         if item.person_id not in known:
-            raise ValidationError("选择的人物不在已提取清单中，请先提取人物。")
+            raise ValidationError("选择的人物或参考图不在项目素材中，请先上传或提取人物。")
     candidate = snapshot.project.model_dump(mode="json")
     candidate["settings"]["replica_targets"] = [
         {

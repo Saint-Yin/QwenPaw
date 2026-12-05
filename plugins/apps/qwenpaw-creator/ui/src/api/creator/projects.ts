@@ -446,3 +446,13 @@ export function runProjectReplica(
     { method: "POST", body: jsonBody({ prompt, resume }) },
   );
 }
+
+/** LLM judgement on the project prompt (persisted to settings). */
+export function classifyReplicaPrompt(
+  projectId: string,
+): Promise<{ selfMapped: boolean; resolvedPrompt: string }> {
+  return creatorRequest(
+    `/projects/${encodeURIComponent(projectId)}/replica/prompt-classify`,
+    { method: "POST" },
+  );
+}

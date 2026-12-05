@@ -24,10 +24,10 @@ import type {
   ProjectDocument,
 } from "@/contracts/creator";
 import { useAgentDockUiStore } from "@/store/agentDockUiStore";
+import { classifyReplicaPrompt } from "@/api/creator/projects";
 import { useExecutionAuthorizationStore } from "@/store/executionAuthorizationStore";
 import { useFileProjectReviewStore } from "@/store/fileProjectReviewStore";
 import { useProjectSnapshotStore } from "@/store/projectSnapshotStore";
-import { useModelConfigStore } from "@/store/modelConfigStore";
 import { useDecisionFocusStore } from "@/store/decisionFocusStore";
 import { creatorTargetLabel } from "@/lib/creatorPresentation";
 import { showBackendFeedback } from "@/lib/creatorFeedback";
@@ -96,6 +96,7 @@ function trayItemsOf(
   pendingReviews: FileProjectReviewRecord[],
   project: ProjectDocument | null,
   includeReplica: boolean,
+  selfMappedPrompt: boolean,
 ): TrayItem[] {
   return [
     // Blocking items always come first, then reviews (keeping backend order).
@@ -121,6 +122,7 @@ function trayItemsOf(
     // the review surface must exist before the run stamps its mark.
     ...(includeReplica &&
     project &&
+    !selfMappedPrompt &&
     (project.settings.replica_template_id ||
       project.settings.replica_adhoc ||
       project.scenario === "video_edit") &&
@@ -133,12 +135,6 @@ function trayItemsOf(
             kind: "replica",
             label: i18n.t("persons.reviewPerson"),
             replicaKind: "person",
-          },
-          {
-            key: "replica:background",
-            kind: "replica",
-            label: i18n.t("persons.reviewBackground"),
-            replicaKind: "background",
           },
         ] as TrayItem[])
       : []),
@@ -161,15 +157,35 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const project = useProjectSnapshotStore((state) =>
     state.projectId === projectId ? state.project : null,
   );
-  // YOLO (media_review=auto_approve) auto-passes every gate; replacement
-  // reviews only steer the NEXT run there, so they are pure noise and hidden.
-  const modelConfig = useModelConfigStore((state) => state.config);
-  const refreshModelConfig = useModelConfigStore((state) => state.refresh);
+  // The replica person/background cards are input configuration for the
+  // NEXT replica run (who gets replaced by what), not reviews of generated
+  // media: they must stay available even when media_review=auto_approve
+  // hides ordinary review noise.
+  const includeReplicaReviews = true;
+  // 自配对判断由后端 LLM 完成并持久化在 settings.replica_self_mapped；
+  // 未分类时按需触发一次分类，前端不再做正则匹配。
+  const settingsSelfMapped = project?.settings.replica_self_mapped ?? null;
+  const [classifiedSelfMapped, setClassifiedSelfMapped] = useState<
+    boolean | null
+  >(null);
   useEffect(() => {
-    if (modelConfig === null) void refreshModelConfig();
-  }, [modelConfig, refreshModelConfig]);
-  const includeReplicaReviews =
-    modelConfig?.mediaReview?.mode !== "auto_approve";
+    if (!project || settingsSelfMapped !== null) {
+      setClassifiedSelfMapped(null);
+      return;
+    }
+    let cancelled = false;
+    void classifyReplicaPrompt(project.project_id)
+      .then((result) => {
+        if (!cancelled) setClassifiedSelfMapped(Boolean(result.selfMapped));
+      })
+      .catch(() => {
+        if (!cancelled) setClassifiedSelfMapped(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [project?.project_id, settingsSelfMapped]);
+  const selfMappedPrompt = settingsSelfMapped ?? classifiedSelfMapped ?? false;
   const collapsed = useAgentDockUiStore((state) => state.decisionTrayCollapsed);
   const setCollapsed = useAgentDockUiStore(
     (state) => state.setDecisionTrayCollapsed,
@@ -198,6 +214,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
       pendingReviews,
       project,
       includeReplicaReviews,
+      selfMappedPrompt,
     );
     if (blockingReviewIds.length === 0) return all;
     const priority = new Set(blockingReviewIds);
@@ -214,7 +231,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
           !(item.kind === "review" && priority.has(item.review.review_id)),
       ),
     ];
-  }, [blockingReviewIds, includeReplicaReviews, pendingAuths, pendingReviews, project]);
+  }, [blockingReviewIds, includeReplicaReviews, pendingAuths, pendingReviews, project, selfMappedPrompt]);
   const urgent = pendingAuths.length > 0;
 
   const sectionRef = useRef<HTMLElement | null>(null);

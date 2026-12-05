@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -132,6 +133,62 @@ def replica_running(
     return False
 
 
+def replica_pipeline_active(project_id: str) -> bool:
+    """True while this process hosts a live replica task for the project.
+
+    Narrower than :func:`replica_running`: it ignores the Agent's own RUNNING
+    run so tool-layer guards can be called from inside an Agent turn without
+    self-blocking.
+    """
+    task = _RUNNING.get(project_id)
+    return task is not None and not task.done()
+
+
+def replica_start_blocked(services, project_id: str) -> bool:
+    """True when a replica already owns the project (task or durable lease).
+
+    The process-local ``_RUNNING`` map misses leases held by finished tool
+    turns whose replica task is still generating under a replica-run record;
+    the session's active replica-run lease covers that window (double-start
+    race seen in project c891cf04).
+    """
+    if replica_pipeline_active(project_id):
+        return True
+    try:
+        session = services.sessions.get_project_session_snapshot(project_id)
+        run_id = session.active_run_id
+        if run_id and run_id.startswith("replica-run-"):
+            run = CreatorAgentRunStore(services.root).get(project_id, run_id)
+            return run.status is AgentRunStatus.RUNNING
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def replica_status(services, project_id: str) -> dict:
+    """Agent-facing snapshot for replica_orchestrate(action=status)."""
+    running = replica_pipeline_active(project_id)
+    try:
+        snap = services.projects.read(project_id)
+    except Exception:  # noqa: BLE001
+        return {"running": running}
+    settings = snap.project.settings
+    committed = 0
+    timeline = snap.project.timelines.items.get("timeline:main")
+    if timeline is not None:
+        committed = sum(
+            1 for key in timeline.elements_by_id if key.startswith("replica-")
+        )
+    return {
+        "running": running,
+        "segmentsCommitted": committed,
+        "lastInstruction": settings.replica_last_prompt or "",
+        "lastError": settings.replica_last_error or "",
+        "adhoc": bool(settings.replica_adhoc),
+        "templateId": settings.replica_template_id or "",
+    }
+
+
 async def start_adhoc_replica(
     services,
     project_id: str,
@@ -186,10 +243,20 @@ async def start_adhoc_replica(
                     services, template, prompt=text, project_id=project_id,
                 )
             except Exception as exc:  # noqa: BLE001
+                # str(exc) can be empty (e.g. httpx timeout subclasses);
+                # always surface the type and keep the traceback.
                 logger.error(
-                    "replica background failed | project=%s | %s",
-                    project_id, exc,
+                    "replica background failed | project=%s | %s: %s",
+                    project_id, type(exc).__name__, exc, exc_info=True,
                 )
+                if not getattr(exc, "_replica_notified", False):
+                    detail = f"{type(exc).__name__}: {exc}" or type(exc).__name__
+                    _persist_last_error(services, project_id, detail)
+                    _notify_agent(
+                        services, project_id,
+                        f"复刻启动/运行失败：{detail}。请分诊后回复用户，"
+                        "不要盲目重跑。",
+                    )
 
         asyncio.create_task(_background())
     return {"projectId": project_id, "started": True, "resume": resume}
@@ -205,12 +272,21 @@ async def resume_replica(services, project_id: str, intent: str) -> None:
     template = replica_template_for(snap)
     if template is None or template.replica is None:
         return
+    text = (intent or "").strip()
+    if len(text) < 8 and not any(
+        key in text
+        for key in ("替换", "背景", "剧情", "复刻", "换成", "重做", "重新", "换人")
+    ):
+        # Chat-like filler (status questions, acknowledgements) is not an
+        # edit instruction. Reuse the last verified instruction instead of
+        # letting the composer improvise from a question.
+        text = snap.project.settings.replica_last_prompt.strip() or text
     elements = snap.project.timelines.items["timeline:main"].elements_by_id
     present = {
         int(key.split("-")[1]) for key in elements
         if key.startswith("replica-")
     }
-    subjects_up, source_up = await _uploaded_media(
+    subjects_up, _names_up, source_up = await _uploaded_media(
         services, project_id, wait_seconds=1.0,
         exclude_image_versions=(
             {snap.project.settings.replica_background}
@@ -222,7 +298,7 @@ async def resume_replica(services, project_id: str, intent: str) -> None:
     try:
         src = await asyncio.to_thread(_read_source, source, work)
         total = await asyncio.to_thread(_probe_duration, src)
-        cap = (await _extract_intent([intent, snap.project.description]))[
+        cap = (await _extract_intent([text, snap.project.description]))[
             "cap_seconds"
         ]
         if cap is not None:
@@ -242,7 +318,7 @@ async def resume_replica(services, project_id: str, intent: str) -> None:
         return
     await run_replica(
         services, template,
-        prompt=intent or snap.project.description,
+        prompt=text or snap.project.description,
         project_id=project_id,
         subjects_bytes=subjects_up or None,
         source_bytes=source_up,
@@ -408,6 +484,21 @@ class _ReplicaRunBoundary:
         session = self.services.sessions.get_project_session_snapshot(
             self.project_id,
         )
+        # Lease handoff: replica_orchestrate fires from inside an Agent turn,
+        # so that agent run still owns the session while this background task
+        # boots. Stealing the lease mid-run produced the "already owns"
+        # boundary failure and the cursor-backwards crash; wait for the turn
+        # to finish (bounded), else degrade to the old no-boundary path.
+        deadline = time.monotonic() + 180.0
+        while session.active_run_id and time.monotonic() < deadline:
+            time.sleep(2.0)
+            session = self.services.sessions.get_project_session_snapshot(
+                self.project_id,
+            )
+        if session.active_run_id:
+            raise RuntimeError(
+                f"session lease still held after wait: {session.active_run_id}",
+            )
         msgs = self.services.sessions.list_messages(
             self.project_id, session.session_id, after_seq=0, limit=None,
         )
@@ -530,24 +621,103 @@ def _ffmpeg() -> str:
 
 
 def _run_ffmpeg(args: list[str]) -> None:
-    subprocess.run(
-        [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", *args],
-        check=True,
-        capture_output=True,
-    )
+    # -nostdin + DEVNULL: the server may run attached to a terminal (nohup
+    # from a shell); an interactive ffmpeg waiting on stdin once held a
+    # creator-io worker and the project lock behind it, freezing every
+    # session_store reader with it (field incident 2026-12-05).
+    try:
+        subprocess.run(
+            [_ffmpeg(), "-hide_banner", "-nostdin", "-loglevel", "error", "-y", *args],
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:  # pragma: no cover - guard
+        raise RuntimeError(
+            f"ffmpeg 执行超时（600s）：{' '.join(args[:4])}…",
+        ) from exc
 
 
 def _probe_duration(path: Path) -> float:
-    out = subprocess.run(
-        [_ffmpeg(), "-hide_banner", "-i", str(path)],
-        capture_output=True,
-        text=True,
-    ).stderr
+    try:
+        out = subprocess.run(
+            [_ffmpeg(), "-hide_banner", "-nostdin", "-i", str(path)],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        ).stderr
+    except subprocess.TimeoutExpired as exc:  # pragma: no cover - guard
+        raise RuntimeError(
+            f"ffmpeg 时长探测超时（60s）：{path.name}",
+        ) from exc
     for line in out.splitlines():
         if "Duration:" in line:
             h, m, s = line.split("Duration:")[1].split(",")[0].strip().split(":")
             return int(h) * 3600 + int(m) * 60 + float(s)
     raise RuntimeError(f"cannot probe duration: {path}")
+
+
+# DashScope edit models reject reference media below 240x240 with
+# InvalidParameter; aim for 2x that floor so borderline crops survive.
+_REFERENCE_MIN_SIDE = 480
+
+
+def _ensure_min_image_bytes(data: bytes, min_side: int = _REFERENCE_MIN_SIDE) -> bytes:
+    """Proportionally upscale reference images under the edit model's floor.
+
+    Wiki-style character art and YOLO person crops are routinely smaller
+    than 240px on the short side; the provider rejects them outright.
+    Returns the original bytes untouched when they already qualify or
+    when decoding fails (best-effort, never blocks the run).
+    """
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+            if min(width, height) >= min_side:
+                return data
+            scale = min_side / min(width, height)
+            resized = im.resize(
+                (
+                    max(min_side, round(width * scale)),
+                    max(min_side, round(height * scale)),
+                ),
+                Image.LANCZOS,
+            )
+            fmt = (im.format or "PNG").upper()
+            if fmt not in ("PNG", "JPEG", "WEBP"):
+                fmt = "PNG"
+            if fmt == "JPEG" and im.mode not in ("RGB", "L"):
+                resized = resized.convert("RGB")
+            buf = io.BytesIO()
+            resized.save(buf, format=fmt)
+            logger.info(
+                "replica reference upscaled | %dx%d -> %dx%d",
+                width, height, resized.width, resized.height,
+            )
+            return buf.getvalue()
+    except Exception:  # noqa: BLE001
+        return data
+
+
+def _friendly_task_failure(out: dict) -> str:
+    """Translate provider task failures into actionable Chinese guidance."""
+    code = str(out.get("code") or "")
+    message = str(out.get("message") or "")
+    if code == "IPInfringementSuspect":
+        return (
+            "参考图被模型服务判定疑似涉及版权形象，已拒收。"
+            "请更换为原创形象或实拍素材后重试。"
+            f"（原始信息：{message}）"
+        )
+    if code == "InvalidParameter":
+        return f"参考图或源片段不符合模型要求：{message}"
+    return f"replica segment task failed: {out}"
 
 
 def _read_source(source, work: Path) -> Path:
@@ -614,23 +784,32 @@ _INSTRUCTION_SYSTEM_PROMPT = (
     "你是视频编辑指令组装器。输入 JSON 含 base(基准约束)、user_prompt(用户意图)、"
     "n_subjects(主体参考图数)、target_ordinals(定向人物映射的主体下标列表，顺序即定向人物图序)、"
     "background_ordinal(背景图序数或 null)。输出唯一一段中文编辑指令："
+    "方向语义不得颠倒：定向人物图=原视频中被替换者的身份锚点，主体图=替换后的目标形象；"
+    "逐人映射只能写成「将图{定向人物序号}中的人物替换为图{主体序号}中的角色」，"
+    "例：n_subjects=4 且 target_ordinals=[0,2] 时写「将图5中的人物替换为图1中的角色，"
+    "将图6中的人物替换为图3中的角色」；"
     "保留 base 的全部约束；逐人映射子句使用实际图序数（主体图1..N，定向人物图N+1..N+K，背景图最后一张）；"
-    "每个定向人物必须声明：该角色外观、风格、材质、体型比例与四肢/手脚形态一律以对应主体图为最高优先级，"
-    "高于原视频人物的体型与姿态；四肢短粗圆钝、手脚为圆头短肢、无爪子/手指/指甲细节；"
-    "禁止长臂长腿、写实手脚与人类皮肤细节，禁止为匹配动作而拉长或变形；"
+    "每个定向人物必须声明：该角色外形、风格、材质、体型比例与四肢形态一律以对应主体图为最高优先级，"
+    "高于原视频人物的体型与姿态；主体图为写实风格则保持写实解剖结构，为卡通风格则保持卡通特征；"
+    "禁止为贴合原人物姿态而拉长或变形肢体；"
     "有定向人物时声明未被选中的人物完全保持原样；有背景时加背景替换子句且人物动作、运镜与前景光效不变；"
+    "user_prompt 与复刻编辑无关（提问、闲聊、状态询问）时，仅基于 base 与映射输出指令，不得改变映射方向；"
+    "target_ordinals 为空且 user_prompt 已含「图N…替换为图M」映射时，以该用户映射为唯一逐人子句，"
+    "序号与方向原样保留，不得改写为全员替换；"
+    "输出中只允许图序数，不得出现任何文件名；"
     "用户意图与 base(模板基准)冲突时以用户意图为准（尤其背景）：background_override=keep 时即使 base 提到背景替换也必须写「保持原背景不变」；"
     "丢弃用户意图中的时长/切段描述；保持原视频动作、节奏、运镜与画面其余部分不变。"
     "不要输出指令以外的任何内容。"
 )
 
 # Appended after any composed instruction: the reference image's design is
-# authoritative over the source person's anatomy. Without this, edit models
-# stretch a chibi character into the dancer's long limbs and add claws.
+# authoritative over the source person's anatomy. The clause stays
+# style-neutral on purpose: earlier plush-only wording (短圆四肢/无爪子)
+# corrupted photoreal animal subjects into cartoon anatomy.
 _STYLE_PRIORITY_CLAUSE = (
     "替换主体的外形、风格、材质、配色与四肢/手脚形态一律以参考图为最高优先级，"
-    "严格保持参考图的短圆四肢与圆头手脚，无爪子、无手指、无指甲细节；"
-    "禁止长臂长腿、写实手脚与人体皮肤细节；动作节奏与运镜跟随原视频，但身形不得变形或拉长"
+    "以参考图自身风格为准：写实主体保持写实解剖结构，卡通主体保持卡通特征四肢；"
+    "禁止为贴合原人物姿态而拉长或变形肢体；动作节奏与运镜跟随原视频"
 )
 
 _BG_INTENT_SYSTEM_PROMPT = (
@@ -683,12 +862,119 @@ async def _extract_background_intent(text: str) -> str:
         return _fallback()
 
 
+# 「图N…替换为图M」 self-mapped prompts: the user already bound identity
+# anchors to target appearances by ordinal. A configured targeted-person
+# map must not override such a prompt (project 0946: a swapped panel
+# mapping buried a correct user instruction and produced an unedited clip).
+_SELF_MAPPED_RE = re.compile(
+    r"(?:主体)?图\s*\d+[^。；]{0,60}?(?:替换为|换成)\s*(?:主体)?图\s*\d+",
+)
+_ORDINAL_RE = re.compile(r"(?:主体)?图\s*(\d+)")
+# 「与 mainecoon_2.jpg 中…替换为 ragdoll_1.jpg 中…」 style pairs.
+_FILE_MAPPED_RE = re.compile(
+    r"[\w.\-]+\.(?:jpg|jpeg|png|webp)[^。；]{0,60}?(?:替换为|换成)"
+    r"[^。；]{0,20}[\w.\-]+\.(?:jpg|jpeg|png|webp)",
+    re.IGNORECASE,
+)
+
+
+def _prompt_is_self_mapped(user_prompt: str, n_subjects: int) -> bool:
+    """True when the prompt carries its own image-to-image mapping."""
+    text = (user_prompt or "").strip()
+    if not (_SELF_MAPPED_RE.search(text) or _FILE_MAPPED_RE.search(text)):
+        return False
+    # Every referenced ordinal must resolve against the subject list alone;
+    # a prompt written for the targeted layout (图N beyond the subjects) still
+    # needs the person crops, so it is not self-mapped.
+    refs = [int(n) for n in _ORDINAL_RE.findall(text)]
+    return all(1 <= n <= n_subjects for n in refs) if refs else bool(
+        _FILE_MAPPED_RE.search(text)
+    )
+
+
+def _regex_resolve_prompt(
+    user_prompt: str, subject_names: list[str],
+) -> str:
+    """Deterministically swap known filenames for 图N ordinals."""
+    text = user_prompt
+    for i, name in enumerate(subject_names):
+        if name and name in text:
+            text = text.replace(name, f"图{i + 1}")
+    return text
+
+
+_MAPPING_RESOLVE_SYSTEM_PROMPT = (
+    "输入 JSON: user_prompt(用户复刻意图)、n_subjects(主体参考图数量)、"
+    "subject_names(按上传顺序的参考图文件名，下标+1 即图序)。"
+    "只输出 JSON: {\"self_mapped\": bool, \"resolved_prompt\": str}。"
+    "self_mapped：用户是否已自行给出逐人替换映射（用「图N」或用文件名指代都算，"
+    "形式如「与X一致/穿某服装的人替换为Y的形象」）。"
+    "resolved_prompt：把 user_prompt 中出现的 subject_names 文件名按上传顺序"
+    "替换为「图N」（1-based），语义、标点、其余文字原样保留；"
+    "输出中不得残留任何文件名；self_mapped 为 false 时原样返回 user_prompt。"
+)
+
+
+async def _resolve_prompt_mapping(
+    user_prompt: str, n_subjects: int, subject_names: list[str],
+) -> tuple[str, bool]:
+    """LLM main path: detect a self-mapped prompt and normalize filenames.
+
+    The edit model only ever sees positional 图N references, so filenames in
+    a user prompt must be resolved to ordinals before composition. Regex
+    handling stays as the deterministic fallback (same LLM-first pattern as
+    duration intent parsing).
+    """
+    if not (user_prompt or "").strip():
+        return user_prompt, False
+    fallback_text = _regex_resolve_prompt(user_prompt, subject_names)
+    fallback_mapped = _prompt_is_self_mapped(fallback_text, n_subjects)
+    try:
+        from models import text_model
+
+        raw = await text_model.chat_completion(
+            json.dumps(
+                {
+                    "user_prompt": user_prompt,
+                    "n_subjects": n_subjects,
+                    "subject_names": subject_names,
+                },
+                ensure_ascii=False,
+            ),
+            system_prompt=_MAPPING_RESOLVE_SYSTEM_PROMPT,
+            temperature=0.0,
+            timeout=60,
+        )
+        data = json.loads(
+            raw.strip().removeprefix("```json").removesuffix("```").strip(),
+        )
+        resolved = str(data.get("resolved_prompt") or "").strip() or fallback_text
+        # Guard against a hallucinating resolver: ordinals beyond the subject
+        # list would silently break the mapping, so revert to the regex swap.
+        bad = [
+            int(n)
+            for n in _ORDINAL_RE.findall(resolved)
+            if not 1 <= int(n) <= max(n_subjects, 1)
+        ]
+        if bad:
+            resolved, mapped = fallback_text, fallback_mapped
+        else:
+            mapped = bool(data.get("self_mapped")) or fallback_mapped
+        return resolved, mapped
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "replica prompt resolve llm failed, regex fallback | %s", exc,
+        )
+        return fallback_text, fallback_mapped
+
+
 def _default_instruction(
     base: str, user_prompt: str, n_subjects: int,
     target_ordinals: list[int], has_background: bool,
     background_override: str = "none",
 ) -> str:
     parts: list[str] = []
+    base = _strip_legacy_style(base)
     if base:
         parts.append(base)
     if target_ordinals:
@@ -696,16 +982,25 @@ def _default_instruction(
             parts.append(
                 f"将图{n_subjects + i + 1}中的人物替换为图{subject + 1}中的角色，"
                 f"该角色外形、风格、材质与四肢/手脚形态一律以图{subject + 1}为最高优先级（高于原人物体型与姿态），"
-                "四肢短粗圆钝、手脚为圆头短肢、无爪子无手指，禁止长臂长腿与写实手脚，"
-                "禁止为匹配动作而拉长或变形"
+                "主体图为写实风格则保持写实解剖结构，为卡通风格则保持卡通特征，"
+                "禁止为匹配动作而拉长或变形肢体"
             )
         parts.append("未被选中的人物完全保持原样")
     else:
-        ref_names = "、".join(f"图{i + 1}" for i in range(n_subjects))
-        parts.append(
-            f"将视频中的主人公替换为{ref_names}中的主体，主体外形、风格、材质与"
-            "四肢/手脚形态以参考图为最高优先级，禁止长臂长腿与写实手脚"
-        )
+        if _prompt_is_self_mapped(user_prompt, n_subjects):
+            # Composer LLM failed but the user already carries a verified
+            # image-to-image mapping: it becomes the primary clause. The
+            # generic "主人公替换为图1..N" opener would contradict it and
+            # drag face-anchor images in as replacement targets.
+            parts.append(user_prompt)
+            user_prompt = ""
+        else:
+            ref_names = "、".join(f"图{i + 1}" for i in range(n_subjects))
+            parts.append(
+                f"将视频中的主人公替换为{ref_names}中的主体，主体外形、风格、材质与"
+                "四肢/手脚形态以参考图为最高优先级，以参考图自身风格为准，"
+                "禁止为贴合原人物姿态而拉长或变形肢体"
+            )
     if has_background:
         parts.append(
             f"将背景替换为图{n_subjects + len(target_ordinals) + 1}中的场景，"
@@ -722,11 +1017,35 @@ def _default_instruction(
     return "。".join(parts) + "。"
 
 
+# Retired plush-only anatomy wording. Old replica_last_prompt / template
+# edit_prompt values carry it as ``base`` and the composer is told to keep
+# base constraints, which would resurrect the clause after every run; strip
+# those sentences before composing so the style-neutral clause wins.
+# Per-person mapping sentences are dropped too: they are always regenerated
+# from target_ordinals, and an old run may have stored a reversed-direction
+# mapping ("将主体图1对应的人物替换为定向人物图5") that would otherwise
+# survive inside base forever.
+_LEGACY_PLUSH_MARKERS = ("短圆四肢", "短粗圆钝", "无爪子")
+
+
+def _strip_legacy_style(text: str) -> str:
+    if not text:
+        return text
+    kept = [
+        part for part in text.split("。")
+        if part.strip()
+        and not any(marker in part for marker in _LEGACY_PLUSH_MARKERS)
+        and "定向人物图" not in part
+    ]
+    return ("。".join(kept) + "。") if kept else ""
+
+
 async def _compose_instruction(
     base: str, user_prompt: str, n_subjects: int,
     target_ordinals: list[int], has_background: bool,
     background_override: str = "none",
 ) -> str:
+    base = _strip_legacy_style(base)
     fallback = _default_instruction(
         base, user_prompt, n_subjects, target_ordinals, has_background,
         background_override,
@@ -784,24 +1103,32 @@ def _targeted_media(services, project_id, settings, recipe):
         for sel in settings.replica_targets:
             data = _bytes(sel.person_version_id)
             if data:
-                targets_b64.append(base64.b64encode(data).decode())
+                targets_b64.append(
+                    base64.b64encode(_ensure_min_image_bytes(data)).decode(),
+                )
                 ordinals.append(sel.subject_index)
         if settings.replica_background:
             data = _bytes(settings.replica_background)
             if data:
-                background_b64 = base64.b64encode(data).decode()
+                background_b64 = base64.b64encode(
+                    _ensure_min_image_bytes(data),
+                ).decode()
     if not targets_b64:
         for target in recipe.targets:
             if target.person_ref:
                 targets_b64.append(
                     base64.b64encode(
-                        Path(target.person_ref).expanduser().read_bytes(),
+                        _ensure_min_image_bytes(
+                            Path(target.person_ref).expanduser().read_bytes(),
+                        ),
                     ).decode(),
                 )
                 ordinals.append(target.subject_index)
     if background_b64 is None and recipe.background_ref:
         background_b64 = base64.b64encode(
-            Path(recipe.background_ref).expanduser().read_bytes(),
+            _ensure_min_image_bytes(
+                Path(recipe.background_ref).expanduser().read_bytes(),
+            ),
         ).decode()
     return targets_b64, ordinals, background_b64
 
@@ -817,6 +1144,80 @@ def _persist_last_prompt(services, project_id: str, instruction: str) -> None:
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("replica last prompt persist failed | %s", exc)
+
+
+def _persist_self_mapped(services, project_id: str, self_mapped: bool) -> None:
+    try:
+        base = services.projects.read(project_id)
+        if base.project.settings.replica_self_mapped is self_mapped:
+            return
+        candidate = base.project.model_dump(mode="json")
+        candidate["settings"]["replica_self_mapped"] = bool(self_mapped)
+        services.commits.commit(
+            base=base, candidate=candidate,
+            origin=ChangeOrigin.RUNTIME_TASK, review_policy=ReviewPolicy.AUTO_FIX,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("replica self-mapped persist failed | %s", exc)
+
+
+def _persist_last_error(services, project_id: str, detail: str) -> None:
+    try:
+        base = services.projects.read(project_id)
+        candidate = base.project.model_dump(mode="json")
+        candidate["settings"]["replica_last_error"] = detail[:500]
+        services.commits.commit(
+            base=base, candidate=candidate,
+            origin=ChangeOrigin.RUNTIME_TASK, review_policy=ReviewPolicy.AUTO_FIX,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("replica last error persist failed | %s", exc)
+
+
+def _notify_agent(services, project_id: str, text: str) -> None:
+    """Hand a replica outcome back to the Agent as a steered user message.
+
+    The pipeline used to be a silent island: failures never reached the
+    Agent and chat messages were auto-resumed by the router. A runtime
+    notification wakes the Agent so it triages and talks to the user.
+    """
+    try:
+        snap = services.sessions.get_project_session_snapshot(project_id)
+        convs = services.sessions.list_conversations(project_id, snap.session_id)
+        appended = services.sessions.append_message(
+            project_id, snap.session_id, convs[0].conversation_id,
+            role="user",
+            content_parts=[{
+                "type": "text",
+                "text": f"【系统自动消息 · Runtime 通知】\n{text}",
+            }],
+            source="replica-runtime",
+        )
+        services.sessions.append_event(
+            project_id, snap.session_id,
+            event_type="message.completed",
+            actor="replica",
+            message_id=appended.message.message_id,
+            payload={
+                "messageId": appended.message.message_id,
+                "messageSeq": appended.message.message_seq,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "replica agent notify failed | project=%s | %s", project_id, exc,
+        )
+        return
+    try:
+        from services.file_agent_runtime.registry import (
+            notify_creator_agent_runtime,
+        )
+
+        notify_creator_agent_runtime(project_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "replica agent wake failed | project=%s | %s", project_id, exc,
+        )
 
 
 def _edit_payload(
@@ -897,7 +1298,7 @@ async def _generate_segment(
                 dest.write_bytes((await client.get(out["video_url"])).content)
                 return dest
             if out["task_status"] in ("FAILED", "CANCELED", "UNKNOWN"):
-                raise RuntimeError(f"replica segment task failed: {out}")
+                raise RuntimeError(_friendly_task_failure(out))
     raise RuntimeError("replica segment task timed out")
 
 
@@ -1004,7 +1405,15 @@ async def _uploaded_media(
         root = services.projects.project_root(project_id)
         files = snap.project.assets.files_by_id
         subjects: list[bytes] = []
-        for version in snap.project.assets.source_versions_by_id.values():
+        names: list[str] = []
+        # 图N 语义必须等于真实的“上传顺序”。project.json 的 map 会被
+        # 按键名哈希排序存储，直接迭代得到的是随机顺序（曾导致图序错乱）；
+        # 统一按 created_at 升序、version_id 断平，与前端面板同序。
+        ordered_versions = sorted(
+            snap.project.assets.source_versions_by_id.values(),
+            key=lambda version: (version.created_at or "", version.version_id),
+        )
+        for version in ordered_versions:
             if not version.file_id or version.file_id not in files:
                 continue
             path = root / files[version.file_id].relative_uri
@@ -1018,10 +1427,11 @@ async def _uploaded_media(
                 if version.logical_asset_id.startswith("person-"):
                     continue
                 subjects.append(path.read_bytes())
+                names.append(version.name or path.name)
             elif version.media_kind == "video" and source is None:
                 source = path.read_bytes()
         if subjects or asyncio.get_event_loop().time() >= deadline:
-            return subjects, source
+            return subjects, names, source
         await asyncio.sleep(1)
 
 
@@ -1057,7 +1467,7 @@ async def run_replica(
         # Attached to an existing project: its uploaded attachments are the
         # intended subjects/source, ahead of the recipe defaults. The image
         # picked as background is not a subject reference.
-        subjects_up, source_up = await _uploaded_media(
+        subjects_up, names_up, source_up = await _uploaded_media(
             services, project_id, wait_seconds=5.0,
             exclude_image_versions=exclude,
         )
@@ -1065,22 +1475,69 @@ async def run_replica(
             subjects_bytes = subjects_up
         if source_up is not None:
             source_bytes = source_up
+    else:
+        names_up = []
     source = source_bytes if source_bytes is not None else (source_override or recipe.source_url)
     if not source:
         raise ValueError("缺少源视频（source_url / sourceUrl / sourceBase64）")
     if subjects_bytes:
         subjects = list(subjects_bytes)
+        subject_names = list(names_up)
     elif subject_bytes is not None:
         subjects = [subject_bytes]
+        subject_names = []
     else:
         refs = list(recipe.subject_references)
         subjects = [Path(r).expanduser().read_bytes() for r in refs]
+        subject_names = [Path(r).expanduser().name for r in refs]
     if not subjects:
         raise ValueError("缺少主体参考图（subject_references / subjectBase64 / subjectsBase64）")
-    subjects_b64 = [base64.b64encode(s).decode() for s in subjects]
+    if len(subject_names) != len(subjects):
+        subject_names = [f"主体图{i + 1}" for i in range(len(subjects))]
+    subjects_b64 = [
+        base64.b64encode(_ensure_min_image_bytes(s)).decode() for s in subjects
+    ]
+    # LLM main path (regex fallback): understand the user's mapping even
+    # when it is written with filenames, by resolving those names to the
+    # ordinal positions the edit model actually sees.
+    prompt, self_mapped = await _resolve_prompt_mapping(
+        prompt, len(subjects_b64), subject_names,
+    )
+    if project_id is not None:
+        # Persist the LLM judgement so the frontend tray reads a flag
+        # instead of running its own regex on the prompt.
+        _persist_self_mapped(services, project_id, self_mapped)
     targets_b64, target_ordinals, background_b64 = _targeted_media(
         services, project_id, settings, recipe,
     )
+    # User-prompt sovereignty: a verified image-to-image mapping in the
+    # prompt outranks the panel's targeted pairs; injecting the crops would
+    # silently replace the user's mapping (and did, swapped).
+    if target_ordinals and self_mapped:
+        logger.info(
+            "replica targeted mapping skipped | project=%s | "
+            "用户 prompt 已含图对图映射，定向人物配置不注入",
+            project_id,
+        )
+        targets_b64, target_ordinals = [], []
+    # subject_index is 0-based everywhere (UI panel writes it, instruction
+    # composer reads it); an out-of-range value means a 1-based writer crept
+    # in, so fail loudly with the resolved mapping instead of silently
+    # swapping subjects.
+    for ordinal in target_ordinals:
+        if not 0 <= int(ordinal) < len(subjects_b64):
+            raise ValueError(
+                f"定向替换的 subject_index={ordinal} 超出 0-based 范围 "
+                f"[0, {len(subjects_b64) - 1}]；主体图共 {len(subjects_b64)} 张，"
+                "索引从 0 数起（显示主体图N = 索引+1）。请在定向替换面板重新选择。",
+            )
+    if target_ordinals:
+        logger.info(
+            "replica target mapping | project=%s | 定向人物图%s -> 主体图%s",
+            project_id,
+            [len(subjects_b64) + i + 1 for i in range(len(target_ordinals))],
+            [int(o) + 1 for o in target_ordinals],
+        )
     if len(subjects_b64) + len(targets_b64) + (1 if background_b64 else 0) > 10:
         raise ValueError("参考图组合超过模型上限 10 张，请减少选择的人物或主体图")
     # The user's own wording outranks the template/settings defaults.
@@ -1255,14 +1712,35 @@ async def run_replica(
                 task.cancel()
             _say(services, project_id, "复刻已停止，已完成段落保留在时间线。")
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             for task in tasks:
                 task.cancel()
-            _say(services, project_id, f"复刻失败：{exc}")
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else (
+                f"{type(exc).__name__}（无详细信息，见服务端日志）"
+            )
+            _say(services, project_id, f"复刻失败：{detail}")
+            _persist_last_error(services, project_id, detail)
+            _notify_agent(
+                services, project_id,
+                f"复刻管线失败：{detail}"
+                "\n请分诊后回复用户：参考图尺寸/参数类错误说明系统已自动放大的"
+                "修复策略；版权拦截（IPInfringementSuspect）建议更换为原创形象"
+                "或实拍素材；超时/网络类失败询问用户是否 resume。"
+                "未经用户确认不得自行重跑。",
+            )
+            setattr(exc, "_replica_notified", True)
             raise
         _say(
             services, project_id,
             f"复刻完成：{committed} 段已上时间线，可合成成片。",
+        )
+        _persist_last_error(services, project_id, "")
+        _notify_agent(
+            services, project_id,
+            f"复刻完成：{committed} 段已上时间线。"
+            "直接向用户简报（一两句即可），不要为此委派素材理解或读片核对——"
+            "仅当用户明确要求核对质量时才按需核验。若用户之后反馈偏差，再按需核对；"
+            "严禁未经用户明确同意就发起新一轮生成。",
         )
         await boundary.finish(AgentRunStatus.SUCCEEDED)
         return project_id
