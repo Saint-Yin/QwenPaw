@@ -67,3 +67,24 @@ def test_segment_upload_uses_the_configured_video_transport(
         "base_url": "https://platform.agentscope.io/v1",
         "protocol": "DashScope（百炼）",
     }
+
+
+def test_bare_confirmation_reuses_the_stored_goal() -> None:
+    assert (
+        video_replica._replica_intent("继续", "", "详细项目描述")
+        == "详细项目描述"
+    )
+    assert (
+        video_replica._replica_intent("继续复刻！", "最近一次指令", "描述")
+        == "最近一次指令"
+    )
+    assert video_replica._replica_intent("确认重试", "", "描述") == "描述"
+    # A real edit still wins over the stored goal.
+    assert (
+        video_replica._replica_intent("把背景换成夜景", "旧指令", "描述")
+        == "把背景换成夜景"
+    )
+    assert (
+        video_replica._replica_intent("继续，背景保持原样", "", "描述")
+        == "继续，背景保持原样"
+    )

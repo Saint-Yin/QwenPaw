@@ -188,6 +188,39 @@ def replica_status(services, project_id: str) -> dict:
     }
 
 
+_REPLICA_CONFIRMATIONS = frozenset({
+    "继续", "继续吧", "继续复刻", "重试", "再试", "再试一次", "重新跑",
+    "确认", "确认重试", "可以", "可以了", "好的", "好", "行", "开始",
+    "开始吧", "同意", "执行", "跑吧",
+})
+_REPLICA_EDIT_HINTS = (
+    "替换", "背景", "剧情", "换成", "重做", "重新", "换人", "换脸", "人物",
+)
+
+
+def _replica_intent(text: str, last_prompt: str, description: str) -> str:
+    """Resolve the edit goal when the user only confirms a resume.
+
+    ``_compose_instruction`` receives this string alone, so a bare “继续”
+    would drop every subject, wardrobe and background constraint. Reuse the
+    last verified instruction, then the project description, before falling
+    back to the confirmation itself.
+    """
+    stripped = (text or "").strip()
+    normalized = re.sub(r"[\s。.!！?？~～,，、;；:：]+", "", stripped)
+    if normalized in _REPLICA_CONFIRMATIONS or (
+        len(normalized) <= 6
+        and any(word in normalized for word in ("继续", "重试", "确认", "开始"))
+        and not any(word in normalized for word in _REPLICA_EDIT_HINTS)
+    ):
+        return (
+            (last_prompt or "").strip()
+            or (description or "").strip()
+            or stripped
+        )
+    return stripped
+
+
 async def start_adhoc_replica(
     services,
     project_id: str,
@@ -207,7 +240,11 @@ async def start_adhoc_replica(
     if replica_running(services, project_id, ignore_run_id=ignore_run_id):
         return {"projectId": project_id, "alreadyRunning": True}
     snapshot = await asyncio.to_thread(services.projects.read, project_id)
-    text = (prompt or snapshot.project.description or "").strip()
+    text = _replica_intent(
+        prompt,
+        snapshot.project.settings.replica_last_prompt,
+        snapshot.project.description,
+    )
     if not text:
         raise ValidationError("请填写复刻目标描述（prompt）。")
     candidate = snapshot.project.model_dump(mode="json")
@@ -271,15 +308,11 @@ async def resume_replica(services, project_id: str, intent: str) -> None:
     template = replica_template_for(snap)
     if template is None or template.replica is None:
         return
-    text = (intent or "").strip()
-    if len(text) < 8 and not any(
-        key in text
-        for key in ("替换", "背景", "剧情", "复刻", "换成", "重做", "重新", "换人")
-    ):
-        # Chat-like filler (status questions, acknowledgements) is not an
-        # edit instruction. Reuse the last verified instruction instead of
-        # letting the composer improvise from a question.
-        text = snap.project.settings.replica_last_prompt.strip() or text
+    text = _replica_intent(
+        intent,
+        snap.project.settings.replica_last_prompt,
+        snap.project.description,
+    )
     elements = snap.project.timelines.items["timeline:main"].elements_by_id
     present = {
         int(key.split("-")[1]) for key in elements
