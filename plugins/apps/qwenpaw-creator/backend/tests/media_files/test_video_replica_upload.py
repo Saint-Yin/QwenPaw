@@ -67,3 +67,45 @@ def test_segment_upload_uses_the_configured_video_transport(
         "base_url": "https://platform.agentscope.io/v1",
         "protocol": "DashScope（百炼）",
     }
+
+def test_status_subjects_use_the_payload_ordinal_order() -> None:
+    from types import SimpleNamespace
+
+    def version(vid, kind, created, name, logical=None, file_id=None):
+        return SimpleNamespace(
+            version_id=vid,
+            media_kind=kind,
+            created_at=created,
+            name=name,
+            logical_asset_id=logical or f"asset-{vid}",
+            file_id=file_id or f"file-{vid}",
+        )
+
+    versions = {
+        "v-wang": version("v-wang", "image", "2026-12-06T11:03:39.935Z", "wang_yousheng_boxed.jpg"),
+        "v-clip": version("v-clip", "video", "2026-12-06T11:03:40.097Z", "clip.mp4"),
+        "v-wushi": version("v-wushi", "image", "2026-12-06T11:03:40.203Z", "wushi_soldier_boxed.jpg"),
+        "v-sturdy": version("v-sturdy", "image", "2026-12-06T11:03:40.235Z", "person_sturdy_man.png"),
+        "v-young": version("v-young", "image", "2026-12-06T11:03:40.256Z", "person_young_man.png"),
+        "v-bg": version("v-bg", "image", "2026-12-06T11:03:40.300Z", "street.png"),
+        "v-person": version(
+            "v-person", "image", "2026-12-06T11:03:40.400Z", "crop.png",
+            logical="person-abc",
+        ),
+    }
+    snap = SimpleNamespace(
+        project=SimpleNamespace(
+            assets=SimpleNamespace(source_versions_by_id=versions),
+            settings=SimpleNamespace(replica_background="v-bg"),
+        ),
+    )
+
+    subjects = video_replica._status_subjects(snap)
+
+    assert [item["ordinal"] for item in subjects] == [1, 2, 3, 4]
+    assert [item["name"] for item in subjects] == [
+        "wang_yousheng_boxed.jpg",
+        "wushi_soldier_boxed.jpg",
+        "person_sturdy_man.png",
+        "person_young_man.png",
+    ]

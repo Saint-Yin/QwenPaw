@@ -1207,7 +1207,8 @@ def _replica_orchestrate_tool_manifest() -> dict[str, Any]:
             "name": REPLICA_ORCHESTRATE_TOOL_NAME,
             "description": (
                 "复刻编排的唯一 Agent 入口，四种 action："
-                "status=查询复刻运行状态/段落进度/最近指令与错误（只读，无费用）；"
+                "status=查询复刻运行状态/段落进度/最近指令、错误与本次图序"
+                "（subjects 里的 ordinal 就是编辑模型看到的图N；只读，无费用）；"
                 "start=按 prompt 从源片开始全量复刻；"
                 "resume=只补生成时间线缺失的段（停止/失败后恢复）；"
                 "stop=立即停止当前复刻。start 与 resume 会切段、OSS 上传、"
@@ -1215,7 +1216,11 @@ def _replica_orchestrate_tool_manifest() -> dict[str, Any]:
                 "调用成功后本 run 不得再提交 video_edit/r2v 生成指令，"
                 "进度由复刻管线以消息汇报。复刻进行中重复 start 会被拒绝，"
                 "应先 stop 或用 resume。用户只是询问状态时调 status，"
-                "不要重启生成。"
+                "不要重启生成。失败/停止后用户确认重试时，先 status："
+                "lastInstruction 非空就必须原样传给 start/resume 的 prompt，"
+                "不得按项目 description 重新拼图N（旧编号可能已过期）；"
+                "lastInstruction 为空或用户要改映射时才按 status.subjects "
+                "的 ordinal 写图N，原片人物的指认图不能当作替换目标。"
             ),
             "parameters": {
                 "type": "object",

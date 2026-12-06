@@ -164,6 +164,40 @@ def replica_start_blocked(services, project_id: str) -> bool:
     return False
 
 
+def _status_subjects(snap) -> list[dict]:
+    """Subject images in the exact order the edit model will see them.
+
+    Same ordering as ``_uploaded_media`` (created_at, then version id) so the
+    Agent can turn a role name into the 图N the payload really uses instead of
+    reusing ordinal numbers from the project description, which were written
+    against an earlier attachment layout.
+    """
+    settings = snap.project.settings
+    excluded = (
+        {settings.replica_background} if settings.replica_background else set()
+    )
+    ordered = sorted(
+        snap.project.assets.source_versions_by_id.values(),
+        key=lambda version: (version.created_at or "", version.version_id),
+    )
+    subjects = []
+    for version in ordered:
+        if version.media_kind != "image" or not version.file_id:
+            continue
+        if version.version_id in excluded:
+            continue
+        if version.logical_asset_id.startswith("person-"):
+            continue
+        subjects.append(
+            {
+                "ordinal": len(subjects) + 1,
+                "name": version.name or version.version_id,
+                "versionId": version.version_id,
+            },
+        )
+    return subjects
+
+
 def replica_status(services, project_id: str) -> dict:
     """Agent-facing snapshot for replica_orchestrate(action=status)."""
     running = replica_pipeline_active(project_id)
@@ -185,6 +219,7 @@ def replica_status(services, project_id: str) -> dict:
         "lastError": settings.replica_last_error or "",
         "adhoc": bool(settings.replica_adhoc),
         "templateId": settings.replica_template_id or "",
+        "subjects": _status_subjects(snap),
     }
 
 
@@ -1611,6 +1646,10 @@ async def run_replica(
         ).last_consumed_message_seq
     except Exception:  # noqa: BLE001
         pass
+    # Persist before anything can fail: a failed run still leaves the exact
+    # instruction this payload produced, so a confirmed retry can reuse it
+    # verbatim instead of re-deriving 图N from the project description.
+    _persist_last_prompt(services, project_id, state["instruction"])
     _say(services, project_id, f"收到，复刻任务启动：{template.name}。")
     work = Path(tempfile.mkdtemp(prefix="replica-"))
     try:
@@ -1736,7 +1775,9 @@ async def run_replica(
                 "\n请分诊后回复用户：参考图尺寸/参数类错误说明系统已自动放大的"
                 "修复策略；版权拦截（IPInfringementSuspect）建议更换为原创形象"
                 "或实拍素材；超时/网络类失败询问用户是否 resume。"
-                "未经用户确认不得自行重跑。",
+                "未经用户确认不得自行重跑。用户确认重试时，先 status："
+                "lastInstruction 非空就必须把它原样传给 start/resume 的 prompt，"
+                "不要用项目 description 重新拼图N（那里的编号可能已过期）。",
             )
             setattr(exc, "_replica_notified", True)
             raise
