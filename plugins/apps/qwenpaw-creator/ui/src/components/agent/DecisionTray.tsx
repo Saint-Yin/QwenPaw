@@ -25,7 +25,7 @@ import type {
   ProjectDocument,
 } from "@/contracts/creator";
 import { useAgentDockUiStore } from "@/store/agentDockUiStore";
-import { classifyReplicaPrompt, getReplicaRoles } from "@/api/creator/projects";
+import { getReplicaRoles } from "@/api/creator/projects";
 import type { ReplicaRolesResponse } from "@/api/creator/projects";
 import { useExecutionAuthorizationStore } from "@/store/executionAuthorizationStore";
 import { useFileProjectReviewStore } from "@/store/fileProjectReviewStore";
@@ -35,7 +35,6 @@ import { creatorTargetLabel } from "@/lib/creatorPresentation";
 import { showBackendFeedback } from "@/lib/creatorFeedback";
 import { pendingUserReviewOperations } from "@/lib/fileProjectReviewDecisions";
 import ExecutionAuthorizationCard from "./ExecutionAuthorizationCard";
-import ReplicaReviewCard from "@/components/creator/ReplicaReviewCard";
 import ReplicaRoleCard from "@/components/creator/ReplicaRoleCard";
 import FileProjectReviewPanel, {
   reviewPendingUnits,
@@ -89,12 +88,6 @@ type TrayItem =
     }
   | {
       key: string;
-      kind: "replica";
-      label: string;
-      replicaKind: "person" | "background";
-    }
-  | {
-      key: string;
       kind: "replica-roles";
       label: string;
     };
@@ -103,9 +96,7 @@ function trayItemsOf(
   pendingAuths: ExecutionAuthorizationView[],
   pendingReviews: FileProjectReviewRecord[],
   project: ProjectDocument | null,
-  includeReplica: boolean,
-  selfMappedPrompt: boolean,
-  replicaRoles: { hasRoles: boolean; active: boolean },
+  roleBindingActive: boolean,
 ): TrayItem[] {
   return [
     // Blocking items always come first, then reviews (keeping backend order).
@@ -126,36 +117,12 @@ function trayItemsOf(
     })),
     // Template role binding comes before the run so the user picks photos
     // by role instead of counting 图N ordinals.
-    ...(replicaRoles.active
+    ...(roleBindingActive
       ? ([
           {
             key: "replica:roles",
             kind: "replica-roles",
             label: i18n.t("persons.roleBinding"),
-          },
-        ] as TrayItem[])
-      : []),
-    // Replica replacement reviews: person mapping and background choice are
-    // separate review units, pinned whenever the project runs the replica
-    // pipeline (template-backed or template-free). Editing-scenario projects
-    // get them too: the Agent may decide replica orchestration for them, and
-    // the review surface must exist before the run stamps its mark.
-    ...(includeReplica &&
-    project &&
-    !replicaRoles.hasRoles &&
-    !selfMappedPrompt &&
-    (project.settings.replica_template_id ||
-      project.settings.replica_adhoc ||
-      project.scenario === "video_edit") &&
-    Object.values(project.assets.source_versions_by_id).some(
-      (version) => version.media_kind === "video",
-    )
-      ? ([
-          {
-            key: "replica:person",
-            kind: "replica",
-            label: i18n.t("persons.reviewPerson"),
-            replicaKind: "person",
           },
         ] as TrayItem[])
       : []),
@@ -178,35 +145,6 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const project = useProjectSnapshotStore((state) =>
     state.projectId === projectId ? state.project : null,
   );
-  // The replica person/background cards are input configuration for the
-  // NEXT replica run (who gets replaced by what), not reviews of generated
-  // media: they must stay available even when media_review=auto_approve
-  // hides ordinary review noise.
-  const includeReplicaReviews = true;
-  // 自配对判断由后端 LLM 完成并持久化在 settings.replica_self_mapped；
-  // 未分类时按需触发一次分类，前端不再做正则匹配。
-  const settingsSelfMapped = project?.settings.replica_self_mapped ?? null;
-  const [classifiedSelfMapped, setClassifiedSelfMapped] = useState<
-    boolean | null
-  >(null);
-  useEffect(() => {
-    if (!project || settingsSelfMapped !== null) {
-      setClassifiedSelfMapped(null);
-      return;
-    }
-    let cancelled = false;
-    void classifyReplicaPrompt(project.project_id)
-      .then((result) => {
-        if (!cancelled) setClassifiedSelfMapped(Boolean(result.selfMapped));
-      })
-      .catch(() => {
-        if (!cancelled) setClassifiedSelfMapped(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [project?.project_id, settingsSelfMapped]);
-  const selfMappedPrompt = settingsSelfMapped ?? classifiedSelfMapped ?? false;
   // Role templates hold the replica until the launch page binds images:
   // one subject slot per role, no 图N counting for the user.
   const replicaTemplateId = project?.settings.replica_template_id ?? null;
@@ -271,9 +209,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
       pendingAuths,
       pendingReviews,
       project,
-      includeReplicaReviews,
-      selfMappedPrompt,
-      { hasRoles: hasRoleTemplate, active: roleBindingActive },
+      roleBindingActive,
     );
     if (blockingReviewIds.length === 0) return all;
     const priority = new Set(blockingReviewIds);
@@ -290,7 +226,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
           !(item.kind === "review" && priority.has(item.review.review_id)),
       ),
     ];
-  }, [blockingReviewIds, hasRoleTemplate, includeReplicaReviews, pendingAuths, pendingReviews, project, roleBindingActive, selfMappedPrompt]);
+  }, [blockingReviewIds, pendingAuths, pendingReviews, project, roleBindingActive]);
   const urgent = pendingAuths.length > 0;
 
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -347,10 +283,10 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const [listMode, setListMode] = useState(false);
   const [listTouched, setListTouched] = useState(false);
   const replicaPresent = items.some(
-    (item) => item.kind === "replica" || item.kind === "replica-roles",
+    (item) => item.kind === "replica-roles",
   );
-  // Replica reviews are two tall cards: show them stacked by default so both
-  // replacement plans are reviewable without paging through the stack.
+  // The role binding card is tall: show it expanded by default so it is
+  // reviewable without paging through the stack.
   useEffect(() => {
     if (replicaPresent && !listTouched) setListMode(true);
   }, [replicaPresent, listTouched]);
@@ -522,12 +458,6 @@ function DecisionTray({ projectId }: { projectId: string }) {
       <ExecutionAuthorizationCard
         authorization={item.authorization}
         project={project}
-      />
-    ) : item.kind === "replica" ? (
-      <ReplicaReviewCard
-        projectId={projectId}
-        project={project!}
-        variant={item.replicaKind}
       />
     ) : item.kind === "replica-roles" ? (
       <ReplicaRoleCard

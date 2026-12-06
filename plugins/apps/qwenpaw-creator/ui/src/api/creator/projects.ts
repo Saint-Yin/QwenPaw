@@ -404,37 +404,6 @@ export function analyzeProjectPersons(
   );
 }
 
-/** Multi-person targeted replacement: person crop -> subject ordinal. */
-export function selectProjectPersons(
-  projectId: string,
-  selections: PersonSelectionInput[],
-): Promise<{ ok: boolean; generation: number }> {
-  return creatorRequest(
-    `/projects/${encodeURIComponent(projectId)}/persons/select`,
-    { method: "POST", body: jsonBody({ selections }) },
-  );
-}
-
-/** Pick (or clear) the scene image replacing the MV background. */
-export function selectProjectBackground(
-  projectId: string,
-  versionId: string | null,
-): Promise<{ ok: boolean; generation: number }> {
-  return creatorRequest(
-    `/projects/${encodeURIComponent(projectId)}/background/select`,
-    { method: "POST", body: jsonBody({ versionId }) },
-  );
-}
-
-/** Images the understanding/whitelist judged usable as a background. */
-export function getReplicaBackgroundCandidates(
-  projectId: string,
-): Promise<{ versionIds: string[] }> {
-  return creatorRequest(
-    `/projects/${encodeURIComponent(projectId)}/replica/background-candidates`,
-  );
-}
-
 /** Template-free replica run: recipe synthesized from uploads/selections. */
 export function runProjectReplica(
   projectId: string,
@@ -444,16 +413,6 @@ export function runProjectReplica(
   return creatorRequest(
     `/projects/${encodeURIComponent(projectId)}/replica-run`,
     { method: "POST", body: jsonBody({ prompt, resume }) },
-  );
-}
-
-/** LLM judgement on the project prompt (persisted to settings). */
-export function classifyReplicaPrompt(
-  projectId: string,
-): Promise<{ selfMapped: boolean; resolvedPrompt: string }> {
-  return creatorRequest(
-    `/projects/${encodeURIComponent(projectId)}/replica/prompt-classify`,
-    { method: "POST" },
   );
 }
 
