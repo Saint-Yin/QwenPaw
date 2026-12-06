@@ -109,3 +109,55 @@ def test_status_subjects_use_the_payload_ordinal_order() -> None:
         "person_sturdy_man.png",
         "person_young_man.png",
     ]
+
+
+def test_status_reports_the_saved_role_binding() -> None:
+    from types import SimpleNamespace
+
+    def version(vid, created, name):
+        return SimpleNamespace(
+            version_id=vid,
+            media_kind="image",
+            created_at=created,
+            name=name,
+            logical_asset_id=f"asset-{vid}",
+            file_id=f"file-{vid}",
+        )
+
+    versions = {
+        "v-wang": version("v-wang", "2026-12-06T11:03:39.9Z", "wang.jpg"),
+        "v-wushi": version("v-wushi", "2026-12-06T11:03:40.2Z", "wushi.jpg"),
+        "v-sturdy": version("v-sturdy", "2026-12-06T11:03:40.3Z", "sturdy.png"),
+        "v-young": version("v-young", "2026-12-06T11:03:40.4Z", "young.png"),
+    }
+    settings = SimpleNamespace(
+        replica_background=None,
+        replica_targets=[
+            SimpleNamespace(person_version_id="v-wang", subject_index=2),
+            SimpleNamespace(person_version_id="v-wushi", subject_index=3),
+        ],
+        replica_last_prompt="",
+        replica_last_error="",
+        replica_adhoc=True,
+        replica_template_id=None,
+    )
+    snap = SimpleNamespace(
+        project=SimpleNamespace(
+            assets=SimpleNamespace(source_versions_by_id=versions),
+            settings=settings,
+            timelines=SimpleNamespace(
+                items={"timeline:main": SimpleNamespace(elements_by_id={})},
+            ),
+        ),
+        generation=1,
+    )
+    services = SimpleNamespace(
+        projects=SimpleNamespace(read=lambda _project_id: snap),
+    )
+
+    status = video_replica.replica_status(services, "project-x")
+
+    assert status["targets"] == [
+        {"anchorOrdinal": 1, "anchorName": "wang.jpg", "targetOrdinal": 3},
+        {"anchorOrdinal": 2, "anchorName": "wushi.jpg", "targetOrdinal": 4},
+    ]

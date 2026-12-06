@@ -1208,7 +1208,8 @@ def _replica_orchestrate_tool_manifest() -> dict[str, Any]:
             "description": (
                 "复刻编排的唯一 Agent 入口，四种 action："
                 "status=查询复刻运行状态/段落进度/最近指令、错误与本次图序"
-                "（subjects 里的 ordinal 就是编辑模型看到的图N；只读，无费用）；"
+                "（subjects 里的 ordinal 就是编辑模型看到的图N；targets 是"
+                "面板绑定：anchorOrdinal→targetOrdinal；只读，无费用）；"
                 "start=按 prompt 从源片开始全量复刻；"
                 "resume=只补生成时间线缺失的段（停止/失败后恢复）；"
                 "stop=立即停止当前复刻。start 与 resume 会切段、OSS 上传、"

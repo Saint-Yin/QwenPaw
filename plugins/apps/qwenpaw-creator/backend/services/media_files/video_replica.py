@@ -212,6 +212,23 @@ def replica_status(services, project_id: str) -> dict:
         committed = sum(
             1 for key in timeline.elements_by_id if key.startswith("replica-")
         )
+    subjects = _status_subjects(snap)
+    ordinal_by_version = {
+        item["versionId"]: item["ordinal"] for item in subjects
+    }
+    name_by_version = {
+        item["versionId"]: item["name"] for item in subjects
+    }
+    targets = [
+        {
+            "anchorOrdinal": ordinal_by_version.get(sel.person_version_id),
+            "anchorName": name_by_version.get(
+                sel.person_version_id, sel.person_version_id,
+            ),
+            "targetOrdinal": int(sel.subject_index) + 1,
+        }
+        for sel in settings.replica_targets
+    ]
     return {
         "running": running,
         "segmentsCommitted": committed,
@@ -219,7 +236,8 @@ def replica_status(services, project_id: str) -> dict:
         "lastError": settings.replica_last_error or "",
         "adhoc": bool(settings.replica_adhoc),
         "templateId": settings.replica_template_id or "",
-        "subjects": _status_subjects(snap),
+        "subjects": subjects,
+        "targets": targets,
     }
 
 
