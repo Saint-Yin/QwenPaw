@@ -520,14 +520,24 @@ class _StreamingSink:
         return self.digest.hexdigest(), self.size, bytes(self.prefix)
 
 
-def _normalized_ip(value: str, *, allow_private: bool = False) -> str:
+def _parsed_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     try:
-        address = ipaddress.ip_address(str(value).split("%", 1)[0])
+        return ipaddress.ip_address(str(value).split("%", 1)[0])
     except ValueError as error:
         raise ValidationError("远程视频解析到了非法 IP") from error
+
+
+def _normalized_ip(value: str, *, allow_private: bool = False) -> str:
+    address = _parsed_ip(value)
     if not allow_private and not address.is_global:
         raise ValidationError("远程视频不允许访问本机、私有或保留网络")
     return address.compressed
+
+
+def _has_ipv4_address(addresses: frozenset[str]) -> bool:
+    return any(
+        ipaddress.ip_address(address).version == 4 for address in addresses
+    )
 
 
 def _parse_remote_url(value: str) -> tuple[str, str, int]:
@@ -561,17 +571,24 @@ def _resolver_addresses(
             records = resolver(host, port, type=socket.SOCK_STREAM)
         except (OSError, socket.gaierror) as error:
             raise ValidationError("远程视频主机无法解析") from error
-        addresses = {
-            _normalized_ip(str(record[4][0]), allow_private=allow_private)
-            for record in records
-            if len(record) >= 5 and record[4]
-        }
+        resolved = [str(record[4][0]) for record in records if len(record) >= 5 and record[4]]
     else:
-        addresses = {
-            _normalized_ip(str(literal), allow_private=allow_private),
-        }
-    if not addresses:
+        resolved = [str(literal)]
+    if not resolved:
         raise ValidationError("远程视频主机无法解析")
+    # Provider CDNs can publish a reserved record alongside a public one
+    # (Alibaba oss-accelerate answers with 2001:2::/48, the RFC 5180
+    # benchmarking range). Rejecting the whole host for that unusable
+    # record failed successful generations at download time, so keep only
+    # the addresses this hop may actually use. The connected peer is still
+    # required to be in this set, which preserves the SSRF guarantee.
+    addresses = {
+        address.compressed
+        for address in (_parsed_ip(value) for value in resolved)
+        if allow_private or address.is_global
+    }
+    if not addresses:
+        raise ValidationError("远程视频不允许访问本机、私有或保留网络")
     return frozenset(addresses)
 
 
@@ -833,8 +850,21 @@ class SecureR2VVideoMaterializer:
     ) -> str:
         current = await self._resolve(source, deadline)
         credential_origin = _url_origin(current.url)
+        transport = self.transport
+        if (
+            transport is None
+            and not current.allow_private
+            and _has_ipv4_address(current.addresses)
+        ):
+            # Some VPN/DNS setups answer a CDN name with both a public A
+            # and a reserved AAAA (RFC 5180 2001:2::/48). The OS then
+            # connects over that IPv6 route and the peer check rejects a
+            # download the public IPv4 would have served. Bind the local
+            # side to IPv4 so the connection stays on the pre-resolved
+            # global address set; IPv6-only hosts keep the default path.
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
         async with httpx.AsyncClient(
-            transport=self.transport,
+            transport=transport,
             follow_redirects=False,
             trust_env=False,
             timeout=None,
