@@ -35,7 +35,7 @@ import httpx
 
 from models import config as model_config
 from models.concurrency import model_slot
-from models.media_transport import upload_file_to_oss
+from models.media_transport import upload_reference_file_for_provider
 from models.video_capabilities import video_edit_max_input_seconds
 from domain.enums import CreatorGoalStatus
 from domain.errors import ValidationError
@@ -56,7 +56,6 @@ from utils.logger import setup_logger
 
 logger = setup_logger("services.media_files.video_replica")
 
-_OSS_POLICY_URL = "https://dashscope.aliyuncs.com/api/v1/uploads"
 _RUNNING: dict[str, asyncio.Task] = {}
 ADHOC_TEMPLATE_ID = "adhoc:replica"
 
@@ -768,16 +767,21 @@ def _remux_original(seg: Path, src: Path, start: float, end: float, work: Path) 
     return out
 
 
-async def _upload(content: bytes, filename: str, model: str, api_key: str) -> str:
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.get(
-            _OSS_POLICY_URL,
-            params={"action": "getPolicy", "model": model},
-            headers={"Authorization": f"Bearer {api_key}"},
-        )
-        resp.raise_for_status()
-        policy = resp.json()["data"]
-    return await upload_file_to_oss(content, filename, policy)
+async def _upload_segment(seg: dict, model: str, api_key: str) -> str:
+    """Send one source segment through the configured video provider channel.
+
+    The AgentScope proxy has no Bailian upload identity and fetches a public
+    URL from its own media bucket; a Bailian endpoint keeps the model-bound
+    ``oss://`` upload; any other gateway receives the bytes inline.
+    """
+    return await upload_reference_file_for_provider(
+        seg["path"],
+        api_key=api_key,
+        model_name=model,
+        media_type="video/mp4",
+        base_url=model_config.get_video_base_url(),
+        protocol=model_config.get_video_protocol(),
+    )
 
 
 _INSTRUCTION_SYSTEM_PROMPT = (
@@ -1263,7 +1267,7 @@ async def _generate_segment(
 ) -> Path:
     model = recipe.edit_model
     if recipe.mode == "subject_swap":
-        seg_url = await _upload(seg["path"].read_bytes(), seg["path"].name, model, api_key)
+        seg_url = await _upload_segment(seg, model, api_key)
     else:
         seg_url = ""
     payload = _edit_payload(
@@ -1274,14 +1278,19 @@ async def _generate_segment(
         # Provider semaphore follows the global video convention; only the
         # submit is gated, task polling must not hold a slot.
         async with model_slot("video"):
+            submit_headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "X-DashScope-Async": "enable",
+            }
+            if not model_config.is_agentscope_gateway(
+                protocol=model_config.get_video_protocol(),
+                base_url=model_config.get_video_base_url(),
+            ):
+                submit_headers["X-DashScope-OssResourceResolve"] = "enable"
             resp = await client.post(
                 model_config.get_video_submit_url(),
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "X-DashScope-Async": "enable",
-                    "X-DashScope-OssResourceResolve": "enable",
-                },
+                headers=submit_headers,
                 json=payload,
             )
         resp.raise_for_status()
