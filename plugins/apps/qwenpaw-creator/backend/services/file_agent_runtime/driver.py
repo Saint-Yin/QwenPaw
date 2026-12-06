@@ -1221,6 +1221,8 @@ def _replica_orchestrate_tool_manifest() -> dict[str, Any]:
                 "不得按项目 description 重新拼图N（旧编号可能已过期）；"
                 "lastInstruction 为空或用户要改映射时才按 status.subjects "
                 "的 ordinal 写图N，原片人物的指认图不能当作替换目标。"
+                "上一轮已完成、用户只是要重做时，不要盲目复用上一轮指令，"
+                "先按 status.subjects 与用户新指令核对图序。"
             ),
             "parameters": {
                 "type": "object",
