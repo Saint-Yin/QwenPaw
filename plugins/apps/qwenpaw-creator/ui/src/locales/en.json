@@ -672,7 +672,14 @@
     "noPersons": "No people extracted yet. Use 'Extract people' to identify members from the source video.",
     "selectPersonFirst": "No subject images available; upload a character image before checking people.",
     "uploadScene": "Upload scene image",
-    "clearBackground": "Clear background"
+    "clearBackground": "Clear background",
+    "roleBinding": "Role binding",
+    "roleHint": "Pick a replacement photo for each role; unselected roles keep the template's own characters.",
+    "roleDefault": "Template default",
+    "roleStart": "Start replica",
+    "roleStarted": "Replica started",
+    "roleUpload": "Upload image",
+    "roleNoImages": "No replacement images yet — upload one, or keep the template defaults."
   },
   "assets": {
     "title": "Assets & Products",

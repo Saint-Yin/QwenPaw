@@ -1,5 +1,6 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -24,7 +25,8 @@ import type {
   ProjectDocument,
 } from "@/contracts/creator";
 import { useAgentDockUiStore } from "@/store/agentDockUiStore";
-import { classifyReplicaPrompt } from "@/api/creator/projects";
+import { classifyReplicaPrompt, getReplicaRoles } from "@/api/creator/projects";
+import type { ReplicaRolesResponse } from "@/api/creator/projects";
 import { useExecutionAuthorizationStore } from "@/store/executionAuthorizationStore";
 import { useFileProjectReviewStore } from "@/store/fileProjectReviewStore";
 import { useProjectSnapshotStore } from "@/store/projectSnapshotStore";
@@ -34,6 +36,7 @@ import { showBackendFeedback } from "@/lib/creatorFeedback";
 import { pendingUserReviewOperations } from "@/lib/fileProjectReviewDecisions";
 import ExecutionAuthorizationCard from "./ExecutionAuthorizationCard";
 import ReplicaReviewCard from "@/components/creator/ReplicaReviewCard";
+import ReplicaRoleCard from "@/components/creator/ReplicaRoleCard";
 import FileProjectReviewPanel, {
   reviewPendingUnits,
   reviewTrayLabel,
@@ -89,6 +92,11 @@ type TrayItem =
       kind: "replica";
       label: string;
       replicaKind: "person" | "background";
+    }
+  | {
+      key: string;
+      kind: "replica-roles";
+      label: string;
     };
 
 function trayItemsOf(
@@ -97,6 +105,7 @@ function trayItemsOf(
   project: ProjectDocument | null,
   includeReplica: boolean,
   selfMappedPrompt: boolean,
+  replicaRoles: { hasRoles: boolean; active: boolean },
 ): TrayItem[] {
   return [
     // Blocking items always come first, then reviews (keeping backend order).
@@ -115,6 +124,17 @@ function trayItemsOf(
       label: reviewTrayLabel(review),
       review,
     })),
+    // Template role binding comes before the run so the user picks photos
+    // by role instead of counting 图N ordinals.
+    ...(replicaRoles.active
+      ? ([
+          {
+            key: "replica:roles",
+            kind: "replica-roles",
+            label: i18n.t("persons.roleBinding"),
+          },
+        ] as TrayItem[])
+      : []),
     // Replica replacement reviews: person mapping and background choice are
     // separate review units, pinned whenever the project runs the replica
     // pipeline (template-backed or template-free). Editing-scenario projects
@@ -122,6 +142,7 @@ function trayItemsOf(
     // the review surface must exist before the run stamps its mark.
     ...(includeReplica &&
     project &&
+    !replicaRoles.hasRoles &&
     !selfMappedPrompt &&
     (project.settings.replica_template_id ||
       project.settings.replica_adhoc ||
@@ -186,6 +207,43 @@ function DecisionTray({ projectId }: { projectId: string }) {
     };
   }, [project?.project_id, settingsSelfMapped]);
   const selfMappedPrompt = settingsSelfMapped ?? classifiedSelfMapped ?? false;
+  // Role templates hold the replica until the launch page binds images:
+  // one subject slot per role, no 图N counting for the user.
+  const replicaTemplateId = project?.settings.replica_template_id ?? null;
+  const bindingsKey = JSON.stringify(
+    project?.settings.replica_role_bindings ?? [],
+  );
+  const [replicaRoles, setReplicaRoles] =
+    useState<ReplicaRolesResponse | null>(null);
+  const refreshReplicaRoles = useCallback(() => {
+    if (!replicaTemplateId) {
+      setReplicaRoles(null);
+      return Promise.resolve();
+    }
+    return getReplicaRoles(projectId)
+      .then(setReplicaRoles)
+      .catch(() => setReplicaRoles(null));
+  }, [projectId, replicaTemplateId]);
+  useEffect(() => {
+    void refreshReplicaRoles();
+  }, [refreshReplicaRoles, bindingsKey]);
+  const replicaRolesStarted = replicaRoles?.started ?? false;
+  useEffect(() => {
+    if (!replicaTemplateId || !replicaRoles || replicaRolesStarted) return;
+    const timer = window.setInterval(() => {
+      void refreshReplicaRoles();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [refreshReplicaRoles, replicaRoles, replicaRolesStarted, replicaTemplateId]);
+  const hasRoleTemplate = Boolean(
+    replicaTemplateId && replicaRoles && replicaRoles.roles.length > 0,
+  );
+  const roleBindingActive = Boolean(
+    hasRoleTemplate &&
+      replicaRoles &&
+      !replicaRoles.started &&
+      !replicaRoles.running,
+  );
   const collapsed = useAgentDockUiStore((state) => state.decisionTrayCollapsed);
   const setCollapsed = useAgentDockUiStore(
     (state) => state.setDecisionTrayCollapsed,
@@ -215,6 +273,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
       project,
       includeReplicaReviews,
       selfMappedPrompt,
+      { hasRoles: hasRoleTemplate, active: roleBindingActive },
     );
     if (blockingReviewIds.length === 0) return all;
     const priority = new Set(blockingReviewIds);
@@ -231,7 +290,7 @@ function DecisionTray({ projectId }: { projectId: string }) {
           !(item.kind === "review" && priority.has(item.review.review_id)),
       ),
     ];
-  }, [blockingReviewIds, includeReplicaReviews, pendingAuths, pendingReviews, project, selfMappedPrompt]);
+  }, [blockingReviewIds, hasRoleTemplate, includeReplicaReviews, pendingAuths, pendingReviews, project, roleBindingActive, selfMappedPrompt]);
   const urgent = pendingAuths.length > 0;
 
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -287,7 +346,9 @@ function DecisionTray({ projectId }: { projectId: string }) {
   const [filter, setFilter] = useState<"all" | "auth" | "review">("all");
   const [listMode, setListMode] = useState(false);
   const [listTouched, setListTouched] = useState(false);
-  const replicaPresent = items.some((item) => item.kind === "replica");
+  const replicaPresent = items.some(
+    (item) => item.kind === "replica" || item.kind === "replica-roles",
+  );
   // Replica reviews are two tall cards: show them stacked by default so both
   // replacement plans are reviewable without paging through the stack.
   useEffect(() => {
@@ -467,6 +528,19 @@ function DecisionTray({ projectId }: { projectId: string }) {
         projectId={projectId}
         project={project!}
         variant={item.replicaKind}
+      />
+    ) : item.kind === "replica-roles" ? (
+      <ReplicaRoleCard
+        projectId={projectId}
+        project={project!}
+        roles={replicaRoles?.roles ?? []}
+        bindings={replicaRoles?.bindings ?? []}
+        onStarted={() => {
+          setReplicaRoles((prev) =>
+            prev ? { ...prev, running: true } : prev,
+          );
+          void refreshReplicaRoles();
+        }}
       />
     ) : (
       <FileProjectReviewPanel projectId={projectId} review={item.review} />

@@ -174,6 +174,13 @@ class ReplicaTargetSelection(StrictModel):
     subject_index: int = 0
 
 
+class ReplicaRoleBinding(StrictModel):
+    """A launch-time image bound to one template role (subject slot)."""
+
+    role_id: str
+    version_id: str
+
+
 class ProjectSettings(StrictModel):
     production_stage: Literal["script", "media"] = "media"
     script_approval_fingerprint: Sha256 | None = None
@@ -229,6 +236,9 @@ class ProjectSettings(StrictModel):
     # mapping? None = not classified yet; frontend tray reads this flag
     # instead of running its own regex.
     replica_self_mapped: bool | None = None
+    # Template role (subject slot) -> launch-time image version. Unset roles
+    # fall back to the template's own default image for that slot.
+    replica_role_bindings: list[ReplicaRoleBinding] = Field(default_factory=list)
 
 
 class CreativeStrategy(StrictModel):

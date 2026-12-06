@@ -28,6 +28,11 @@ export interface ReplicaTargetSelectionDocument extends ProjectJsonRecord {
   subject_index: number;
 }
 
+export interface ReplicaRoleBindingDocument extends ProjectJsonRecord {
+  role_id: string;
+  version_id: string;
+}
+
 export interface ProjectSettingsDocument extends ProjectJsonRecord {
   production_stage?: "script" | "media";
   script_approval_fingerprint?: string | null;
@@ -52,6 +57,8 @@ export interface ProjectSettingsDocument extends ProjectJsonRecord {
   replica_last_prompt?: string;
   /** LLM judgement: prompt already carries an image-to-image mapping. */
   replica_self_mapped?: boolean | null;
+  /** Template role (subject slot) -> launch-time image version. */
+  replica_role_bindings?: ReplicaRoleBindingDocument[];
 }
 
 export interface CreativeStrategyDocument extends ProjectJsonRecord {

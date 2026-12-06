@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -99,6 +100,15 @@ def _user_item(t: UserVideoTemplate) -> dict[str, Any]:
                     for x in t.replica.targets
                 ],
                 "backgroundRef": t.replica.background_ref,
+                "roles": [
+                    {
+                        "roleId": role.role_id,
+                        "label": role.label,
+                        "description": role.description,
+                        "subjectIndex": role.subject_index,
+                    }
+                    for role in t.replica.roles
+                ],
             }
             if t.replica
             else None
@@ -148,6 +158,12 @@ async def create_template(
     return _user_item(template)
 
 
+def _role_label(index: int) -> str:
+    if 0 <= index < 26:
+        return f"角色{chr(ord('A') + index)}"
+    return f"角色{index + 1}"
+
+
 def _carry_replica_recipe(services, snapshot, template) -> None:
     """Replica projects save their recipe, not just style/rhythm.
 
@@ -157,6 +173,7 @@ def _carry_replica_recipe(services, snapshot, template) -> None:
     """
     from services.media_files.user_templates import (
         ReplicaRecipe,
+        ReplicaRole,
         ReplicaTarget,
         _template_path,
     )
@@ -205,31 +222,71 @@ def _carry_replica_recipe(services, snapshot, template) -> None:
             return None
         return (root / assets.files_by_id[version.file_id].relative_uri).read_bytes()
 
-    for version in assets.source_versions_by_id.values():
-        if version.media_kind == "video" and version.file_id in assets.files_by_id:
-            data = _bytes(version.version_id)
-            if data and len(data) <= 200 * 1024 * 1024:
-                path = refs / "source.mp4"
-                path.write_bytes(data)
-                recipe.source_url = str(path)
-            break
+    # Map iteration is hash-ordered in project.json; 图N must follow the real
+    # upload order, and replica outputs are generated segments, not the MV.
+    ordered_versions = sorted(
+        assets.source_versions_by_id.values(),
+        key=lambda version: (version.created_at or "", version.version_id),
+    )
+    for version in ordered_versions:
+        if version.media_kind != "video" or version.file_id not in assets.files_by_id:
+            continue
+        if version.logical_asset_id.startswith("replica-"):
+            continue
+        data = _bytes(version.version_id)
+        if data and len(data) <= 200 * 1024 * 1024:
+            path = refs / "source.mp4"
+            path.write_bytes(data)
+            recipe.source_url = str(path)
+        break
     subject_versions = [
-        v for v in assets.source_versions_by_id.values()
-        if v.media_kind == "image"
-        and not v.logical_asset_id.startswith("person-")
-        and v.version_id != settings.replica_background
-        and v.file_id in assets.files_by_id
+        version for version in ordered_versions
+        if version.media_kind == "image"
+        and not version.logical_asset_id.startswith(("person-", "replica-"))
+        and version.version_id != settings.replica_background
+        and version.file_id in assets.files_by_id
     ]
-    if subject_versions:
-        paths = []
-        for i, version in enumerate(subject_versions):
-            data = _bytes(version.version_id)
-            if data:
-                path = refs / f"subject-{i}.jpg"
-                path.write_bytes(data)
-                paths.append(str(path))
-        if paths:
-            recipe.subject_references = paths
+    paths: list[str] = []
+    for i, version in enumerate(subject_versions):
+        data = _bytes(version.version_id)
+        if data:
+            path = refs / f"subject-{i}.jpg"
+            path.write_bytes(data)
+            paths.append(str(path))
+    if not paths and recipe.subject_references:
+        # Template-derived project launched with the template's own defaults:
+        # those images live in the source template's refs, not project assets.
+        for i, ref in enumerate(recipe.subject_references):
+            try:
+                data = Path(ref).expanduser().read_bytes()
+            except OSError:
+                continue
+            path = refs / f"subject-{i}.jpg"
+            path.write_bytes(data)
+            paths.append(str(path))
+    if paths:
+        recipe.subject_references = paths
+    source_roles = list(recipe.roles)
+    recipe.roles = [
+        ReplicaRole(
+            role_id=(
+                source_roles[i].role_id
+                if i < len(source_roles) and source_roles[i].role_id
+                else f"role-{i + 1}"
+            ),
+            label=(
+                source_roles[i].label
+                if i < len(source_roles) and source_roles[i].label
+                else _role_label(i)
+            ),
+            description=(
+                source_roles[i].description if i < len(source_roles) else ""
+            ),
+            subject_index=i,
+            subject_ref=path,
+        )
+        for i, path in enumerate(paths)
+    ]
     if settings.replica_targets:
         carried = []
         for i, sel in enumerate(settings.replica_targets):

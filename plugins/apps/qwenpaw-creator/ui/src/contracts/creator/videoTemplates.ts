@@ -23,6 +23,12 @@ export interface VideoTemplateSummary {
     editPrompt?: string;
     targets?: { personRef: string; subjectIndex: number }[];
     backgroundRef?: string;
+    roles?: {
+      roleId: string;
+      label: string;
+      description: string;
+      subjectIndex: number;
+    }[];
   } | null;
 }
 

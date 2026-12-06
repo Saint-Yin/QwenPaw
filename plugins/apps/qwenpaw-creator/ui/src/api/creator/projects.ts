@@ -456,3 +456,48 @@ export function classifyReplicaPrompt(
     { method: "POST" },
   );
 }
+
+export interface ReplicaRoleSlot {
+  roleId: string;
+  label: string;
+  description: string;
+  subjectIndex: number;
+}
+
+export interface ReplicaRoleBinding {
+  roleId: string;
+  versionId: string;
+}
+
+export interface ReplicaRolesResponse {
+  templateId: string | null;
+  roles: ReplicaRoleSlot[];
+  bindings: ReplicaRoleBinding[];
+  started: boolean;
+  running: boolean;
+}
+
+/** Role slots of the project's template plus current launch-time bindings. */
+export function getReplicaRoles(
+  projectId: string,
+): Promise<ReplicaRolesResponse> {
+  return creatorRequest(
+    `/projects/${encodeURIComponent(projectId)}/replica/roles`,
+  );
+}
+
+/** Bind role images (or accept template defaults) and start the replica. */
+export function startReplicaFromTemplate(
+  projectId: string,
+  prompt: string,
+  bindings: ReplicaRoleBinding[],
+): Promise<{
+  projectId: string;
+  started?: boolean;
+  alreadyRunning?: boolean;
+}> {
+  return creatorRequest(
+    `/projects/${encodeURIComponent(projectId)}/replica/start`,
+    { method: "POST", body: jsonBody({ prompt, bindings }) },
+  );
+}

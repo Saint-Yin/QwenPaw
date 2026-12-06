@@ -1440,6 +1440,7 @@ async def run_replica(
     template,
     subject_bytes: bytes | None = None,
     subjects_bytes: list[bytes] | None = None,
+    subject_names: list[str] | None = None,
     source_override: str | None = None,
     source_bytes: bytes | None = None,
     prompt: str = "",
@@ -1482,7 +1483,7 @@ async def run_replica(
         raise ValueError("缺少源视频（source_url / sourceUrl / sourceBase64）")
     if subjects_bytes:
         subjects = list(subjects_bytes)
-        subject_names = list(names_up)
+        subject_names = list(subject_names or names_up)
     elif subject_bytes is not None:
         subjects = [subject_bytes]
         subject_names = []

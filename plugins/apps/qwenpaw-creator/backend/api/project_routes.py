@@ -587,6 +587,14 @@ async def create_project(
         raise StorageIntegrityError(str(exc)) from exc
     if replica_tpl is None:
         notify_creator_agent_runtime(project_id)
+    elif replica_tpl.replica is not None and replica_tpl.replica.roles:
+        # Role templates wait for the launch page to bind images before any
+        # paid generation starts; the project stays idle until then.
+        logger.info(
+            "replica template awaiting role bindings | project=%s | roles=%d",
+            project_id,
+            len(replica_tpl.replica.roles),
+        )
     else:
         from services.media_files.video_replica import run_replica
 
@@ -666,6 +674,164 @@ async def run_project_replica(
         request.resume,
         interrupt_agent=True,
     )
+
+
+class ReplicaRoleBindingItem(StrictModel):
+    role_id: str = Field(alias="roleId")
+    version_id: str = Field(alias="versionId")
+
+
+class ReplicaStartRequest(StrictModel):
+    prompt: str = ""
+    bindings: list[ReplicaRoleBindingItem] = Field(default_factory=list)
+
+
+@router.get("/{project_id}/replica/roles")
+async def get_replica_roles(
+    project_id: str,
+    services: CreatorFileServices = Depends(project_file_services),
+):
+    """Role slots of the project's replica template plus current bindings."""
+    from services.media_files.user_templates import load_user_template
+    from services.media_files.video_replica import replica_running
+
+    snapshot = await asyncio.to_thread(services.projects.read, project_id)
+    settings = snapshot.project.settings
+    template = None
+    if settings.replica_template_id:
+        template = await asyncio.to_thread(
+            load_user_template,
+            settings.replica_template_id,
+        )
+    recipe = template.replica if template is not None else None
+    elements = snapshot.project.timelines.items["timeline:main"].elements_by_id
+    return {
+        "templateId": settings.replica_template_id,
+        "roles": [
+            {
+                "roleId": role.role_id,
+                "label": role.label,
+                "description": role.description,
+                "subjectIndex": role.subject_index,
+            }
+            for role in (recipe.roles if recipe is not None else [])
+        ],
+        "bindings": [
+            {"roleId": binding.role_id, "versionId": binding.version_id}
+            for binding in settings.replica_role_bindings
+        ],
+        "started": any(key.startswith("replica-") for key in elements),
+        "running": await asyncio.to_thread(
+            replica_running,
+            services,
+            project_id,
+        ),
+    }
+
+
+@router.post("/{project_id}/replica/start")
+async def start_replica_from_template(
+    project_id: str,
+    request: ReplicaStartRequest,
+    services: CreatorFileServices = Depends(project_file_services),
+):
+    """Start a template replica after the user binds role images.
+
+    Subject images are ordered by role ``subject_index`` so the saved edit
+    prompt's 图N mapping stays valid no matter which photos were picked.
+    Unbound roles fall back to the template's own default image.
+    """
+    from services.media_files.video_replica import (
+        replica_running,
+        replica_template_for,
+        run_replica,
+    )
+
+    if await asyncio.to_thread(replica_running, services, project_id):
+        return {"projectId": project_id, "alreadyRunning": True}
+    snapshot = await asyncio.to_thread(services.projects.read, project_id)
+    template = replica_template_for(snapshot)
+    if template is None or template.replica is None:
+        raise ValidationError("项目没有可用的复刻模板")
+    settings = snapshot.project.settings
+    bindings: dict[str, str] = {
+        item.role_id: item.version_id for item in request.bindings
+    }
+    if not bindings:
+        for binding in settings.replica_role_bindings:
+            bindings[binding.role_id] = binding.version_id
+    roles = sorted(template.replica.roles, key=lambda role: role.subject_index)
+    project_root = services.projects.project_root(project_id)
+    assets = snapshot.project.assets
+    subjects: list[bytes] = []
+    names: list[str] = []
+    for role in roles:
+        version_id = bindings.get(role.role_id)
+        if version_id:
+            version = assets.source_versions_by_id.get(version_id)
+            if (
+                version is None
+                or version.media_kind != "image"
+                or not version.file_id
+                or version.file_id not in assets.files_by_id
+            ):
+                raise ValidationError(
+                    f"角色「{role.label}」绑定的图片不在项目素材中",
+                )
+            subjects.append(
+                (
+                    project_root
+                    / assets.files_by_id[version.file_id].relative_uri
+                ).read_bytes(),
+            )
+            names.append(version.name or f"主体图{role.subject_index + 1}")
+            continue
+        if not role.subject_ref:
+            raise ValidationError(f"角色「{role.label}」未绑定图片")
+        try:
+            subjects.append(
+                Path(role.subject_ref).expanduser().read_bytes(),
+            )
+        except OSError as exc:
+            raise ValidationError(
+                f"模板角色「{role.label}」的默认图缺失",
+            ) from exc
+        names.append(Path(role.subject_ref).expanduser().name)
+    if request.bindings:
+        candidate = snapshot.project.model_dump(mode="json")
+        candidate["settings"]["replica_role_bindings"] = [
+            {"role_id": role_id, "version_id": version_id}
+            for role_id, version_id in bindings.items()
+        ]
+        await services.commit_candidate(
+            base=snapshot,
+            candidate=candidate,
+            origin="frontend_edit",
+            review_policy="auto_fix",
+        )
+    prompt = (
+        request.prompt or snapshot.project.description or "按模板复刻"
+    ).strip()
+
+    async def _background() -> None:
+        try:
+            await run_replica(
+                services,
+                template,
+                subjects_bytes=subjects or None,
+                subject_names=names or None,
+                prompt=prompt,
+                project_id=project_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "replica background failed | project=%s | %s",
+                project_id,
+                exc,
+            )
+
+    asyncio.create_task(_background())
+    return {"projectId": project_id, "started": True}
 
 
 @router.post("/{project_id}/replica/prompt-classify")

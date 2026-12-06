@@ -76,6 +76,22 @@ class ReplicaTarget(BaseModel):
     subject_index: int = 0
 
 
+class ReplicaRole(BaseModel):
+    """One replaceable subject slot exposed by a replica template.
+
+    ``subject_index`` is the 0-based 图N slot the role occupies in the saved
+    edit prompt; ``subject_ref`` is the template-local default image for it.
+    Launching from the template lets the user bind a different image per
+    role without having to reason about ordinal numbers.
+    """
+
+    role_id: str = ""
+    label: str = ""
+    description: str = ""
+    subject_index: int = 0
+    subject_ref: str = ""
+
+
 class ReplicaRecipe(BaseModel):
     """How to re-create a reference video, consumed by the replica service.
 
@@ -100,6 +116,9 @@ class ReplicaRecipe(BaseModel):
     targets: list[ReplicaTarget] = Field(default_factory=list)
     # Scene image path replacing the MV background; empty keeps original.
     background_ref: str = ""
+    # Replaceable subject slots. One role per subject image, in 图N order;
+    # launching with bindings swaps a slot's image without renumbering.
+    roles: list[ReplicaRole] = Field(default_factory=list)
 
 
 class UserVideoTemplate(BaseModel):

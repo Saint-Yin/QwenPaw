@@ -672,7 +672,14 @@
     "noPersons": "尚未提取人物：点右上「提取人物」从源片识别成员。",
     "selectPersonFirst": "暂无主体图：请先上传角色图再勾选人物。",
     "uploadScene": "上传场景图",
-    "clearBackground": "清除背景"
+    "clearBackground": "清除背景",
+    "roleBinding": "角色绑定",
+    "roleHint": "为每个角色选择替换图；未选择的角色使用模板自带人物。",
+    "roleDefault": "模板默认",
+    "roleStart": "开始复刻",
+    "roleStarted": "复刻任务已启动",
+    "roleUpload": "上传图片",
+    "roleNoImages": "还没有可选的替换图，可先上传；不选则使用模板默认人物。"
   },
   "assets": {
     "title": "素材与产物",
