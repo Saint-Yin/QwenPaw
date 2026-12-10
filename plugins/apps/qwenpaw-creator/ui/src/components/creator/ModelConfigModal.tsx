@@ -2351,9 +2351,7 @@ export default function ModelConfigModal({ open, onClose }: Props) {
         ? IMAGE_PROTOCOLS
         : VIDEO_PROTOCOLS;
     if (type === "llm" || type === "vlm") {
-      // Host providers may re-use a protocol name that is already in the
-      // static list; de-duplicate or the Select shows the same row twice.
-      const withDynamic = [...new Set([...base, ...dynamicProtocols])];
+      const withDynamic = [...base, ...dynamicProtocols];
       const customIdx = withDynamic.indexOf("自定义");
       if (customIdx !== -1 && customIdx !== withDynamic.length - 1) {
         withDynamic.splice(customIdx, 1);
@@ -2361,7 +2359,7 @@ export default function ModelConfigModal({ open, onClose }: Props) {
       }
       return withDynamic;
     }
-    return [...new Set(base)];
+    return base;
   };
 
   const getPresetForType = (
