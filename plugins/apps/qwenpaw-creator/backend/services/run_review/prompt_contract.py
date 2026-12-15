@@ -29,10 +29,16 @@ _BORDER_CONTRADICTION = re.compile(
 )
 _BENIGN_BORDER_CONTEXT = re.compile(
     r"(?:"
-    r"无边框外层留白|外层无边框留白|"
+    # "Outer padding has no border" is the documented layout, and the
+    # director system prompt phrases it as "无边框外侧留白". Matching only
+    # "无边框外层留空"/"外层无边框留白" made the agent's own instruction
+    # fail this check, so every position word now counts as benign.
+    r"无边框(?:外侧|外层|周边|边缘|四周)(?:留白|留空)|"
+    r"(?:外侧|外层|周边|边缘|四周)无边框(?:留白|留空)|"
     r"不画(?:第\s*\d+\s*个)?(?:带框)?(?:空槽|占位)|"
     r"(?:不要|禁止|不画)(?:装饰性)?外框|"
     r"unbordered\s+outer\s+(?:whitespace|margin)|"
+    r"borderless\s+outer\s+(?:whitespace|margin)|"
     r"outer\s+(?:whitespace|margin)\s+without\s+borders?|"
     r"no\s+(?:decorative\s+)?outer\s+(?:border|frame)s?"
     r")",
