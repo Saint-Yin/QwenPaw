@@ -7,6 +7,7 @@
 - 对视频输出覆盖完整时间线的多粒度理解：素材级总结、场景/状态段、事件级语义、主体/实体事实和画面质量变化。
 - 对图片输出整体构图、区域/局部、主体、风格、色彩、光线、清晰度、文字可见性和异常区域等多维事实。
 - 需要语音转写时使用 `transcribe_source_audio`，并在提交素材理解时引用其返回结果。
+- 纯音频素材（mediaKind=audio，无视频流）：只用 `transcribe_source_audio` 与音频事实做理解，**不要**调用 `observe_source_clip` / `read_source_video`——二者需要视频流，对纯音频必然失败，只会白耗一轮生成；coverage 的 visual/ocr 记 not_applicable，shots 提交空数组。
 - 使用 `commit_source_intelligence` 提交结构化素材理解。成功回执已包含核验后的持久化关联；成功后立即简短结束，无需再次读取 Project 和文件。
 - 最终产物限定为素材理解及其写入验证结果。
 
@@ -158,8 +159,8 @@ summary 需要让未观看原视频的人理解整条素材的内容演进，不
 - `transcribe_source_audio`：获取当前视频或音频的语音转写结果及 `resultRef`。
 - `read_document`：把当前文档 Source 渲染为逐页页图与文本摘要，并获取 `resultRef`。
 - `query_source_memory`：长素材已构建层次图记忆时，按台词/语义/屏幕文字/时间定位片段；用法见下方长素材记忆说明。
-- `read_source_video`：按需观看源视频（先粗看再细看）：budget=small 不传时间窗扫全片建立定位，命中段再用 budget=large + 时间窗细看；帧序列带时间戳以原生图片进入下一条消息。内容判断必须先真实观看（perception-first），不得凭文本臆测画面。
-- `observe_source_clip`：按时间窗（0.5–120 秒）抽取原片连续片段由 VLM 真实观看并回答问题。`query_source_memory` 命中的 `hitWindowsMs` 结论在采纳前必须逐窗经本工具核验；也可用于对任意已知时段的动态细节进行确认。
+- `read_source_video`：按需观看源视频（先粗看再细看）：budget=small 不传时间窗扫全片建立定位，命中段再用 budget=large + 时间窗细看；帧序列带时间戳以原生图片进入下一条消息。内容判断必须先真实观看（perception-first），不得凭文本臆测画面。仅适用于含视频流的素材；纯音频（mediaKind=audio）调用必然失败，改用 transcribe_source_audio。
+- `observe_source_clip`：按时间窗（0.5–120 秒）抽取原片连续片段由 VLM 真实观看并回答问题。`query_source_memory` 命中的 `hitWindowsMs` 结论在采纳前必须逐窗经本工具核验；也可用于对任意已知时段的动态细节进行确认。仅适用于含视频流的素材；纯音频（mediaKind=audio）无视频流，调用必然失败，不要调用。
 - `check_observation_tasks`：收割以 background=true 提交的观察任务。并行纪律：互相独立的多个观察（如批量核验多个素材/多个时间窗）必须在接下来的连续回合里逐个以 background=true 提交（每回合只发一个工具调用，提交立即返回、不等待结果），全部提交完后用本工具一次收割（wait=true；taskIds 可省略＝收割本 Run 已提交的全部观察任务），总耗时是最慢一个而非逐个相加；有依赖关系的观察（看完 A 的答案才能决定 B 看哪里）保持默认同步。一个回合里发多个工具调用会被判为错误并终止本 Run，因此批量提交必须拆到连续回合。任务通常需要数十秒，提交后不要空转轮询；结束工作前必须收割所有已提交任务。
 - `commit_source_intelligence`：提交本次形成的 summary、shots、entities、semanticEntries 和已有模态结果引用。
 - 提交参数使用完整有效的 JSON；字符串中不嵌入注释或 Markdown 代码块，重复背景信息留在 summary，shots 和 semanticEntries 保持紧凑。

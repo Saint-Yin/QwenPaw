@@ -357,6 +357,8 @@ RECALL_HISTORY_TOOL_NAME = "recall_history"
 BROWSER_USE_TOOL_NAME = "browser_use"
 COMPUTER_USE_TOOL_NAME = "computer_use"
 REPLICA_ORCHESTRATE_TOOL_NAME = "replica_orchestrate"
+LIPSYNC_ORCHESTRATE_TOOL_NAME = "lipsync_orchestrate"
+LIPSYNC_FINALIZE_TOOL_NAME = "lipsync_finalize"
 PERSONS_ANALYZE_TOOL_NAME = "analyze_persons"
 GROUNDING_VISUAL_MAX_BYTES = 16 * 1024 * 1024
 # Restoring a block larger than this would only trade one budget failure for
@@ -1275,6 +1277,111 @@ def _persons_analyze_tool_manifest() -> dict[str, Any]:
     }
 
 
+def _lipsync_orchestrate_tool_manifest() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": LIPSYNC_ORCHESTRATE_TOOL_NAME,
+            "description": (
+                "整首歌曲口型对准的 Agent 入口：把一段音频按当前视频模型上限"
+                "（wan3.0 15s / happywan 45s）切成多段，逐段绑定人像生成并对齐"
+                "原音轨，按顺序拼成整首。**是否段间连贯由你用 continuity 判断**："
+                "同场景/同机位、要一镜到底时用 chain（后段锚定前段末帧、依序"
+                "生成、只派首段）；换场/换机位、不需要连贯时用 independent"
+                "（各段独立、可并行）。会入库切片并产生 N 段生成费用。仅在用户"
+                "明确要求整首/完整歌曲对口型时调用，需要 audioVersionId 与 "
+                "portraitVersionId。状态用 elements 查询。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "projectId": {"type": "string", "minLength": 1},
+                    "audioVersionId": {"type": "string", "minLength": 1},
+                    "portraitVersionId": {"type": "string", "minLength": 1},
+                    "prompt": {
+                        "type": "string",
+                        "description": "可选；缺省用保留原音轨并对口型的默认指令",
+                    },
+                    "timelineId": {
+                        "type": "string",
+                        "description": "可选；缺省主时间线",
+                    },
+                    "startSeconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "可选；首段在时间线上的起点秒",
+                    },
+                    "continuity": {
+                        "type": "string",
+                        "enum": ["chain", "independent"],
+                        "description": (
+                            "内部参数（用户无感知），你自行判断后传入：chain=同场景"
+                            "同机位、一镜到底（后段锚定前段末帧、依序生成）；"
+                            "independent=不需要连贯（换场/换机位，各段独立、可并行）。"
+                            "省略时默认 chain。"
+                        ),
+                    },
+                    "segments": {
+                        "type": "array",
+                        "description": (
+                            "可选；由你决定的分段方案（覆盖整首、从 0s 起首尾相接、"
+                            "无重叠，每段 ≤ 模型上限）。ASR 时间有 1–3s 偏移（例如听感"
+                            "44s 而 ASR 写 45.7s），请以试听/乐句为准修正切点。不传则"
+                            "自动按模型上限 + ASR 切分。vocals=false 表示纯伴奏段（闭口）。"
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "startSeconds": {"type": "number", "minimum": 0},
+                                "durationSeconds": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0,
+                                },
+                                "vocals": {"type": "boolean"},
+                            },
+                            "required": ["startSeconds", "durationSeconds"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["projectId", "audioVersionId", "portraitVersionId"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _lipsync_finalize_tool_manifest() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": LIPSYNC_FINALIZE_TOOL_NAME,
+            "description": (
+                "整首口型对准收尾：把所有已发布的分段视频按 span 顺序拼成一条，"
+                "再用整条原始歌曲音轨做一次总 mux（音轨连续、按视频流时长裁齐 A/V），"
+                "输出到项目 final/lipsync-whole-song.mp4 作为交付文件。"
+                "仅在 lipsync_orchestrate 的分段全部生成并发布后调用；"
+                "只读现有产物做本地合成，不触发新生成、不产生模型计费。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "projectId": {"type": "string", "minLength": 1},
+                    "songVersionId": {
+                        "type": "string",
+                        "description": (
+                            "可选；整条歌曲的 exact version id。缺省从分片资产的 "
+                            "metadata.parentVersionId 反查"
+                        ),
+                    },
+                },
+                "required": ["projectId"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 def _creator_agent_tool_manifest(
     external_skills: list[LoadedSkill] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1291,6 +1398,8 @@ def _creator_agent_tool_manifest(
     # and the user's intent, never from a separate entry point.
     manifest.append(_replica_orchestrate_tool_manifest())
     manifest.append(_persons_analyze_tool_manifest())
+    manifest.append(_lipsync_orchestrate_tool_manifest())
+    manifest.append(_lipsync_finalize_tool_manifest())
     # Every turn that demotes media leaves pointers behind; the model needs the
     # way back on any turn, so this one is never behind a feature switch.
     manifest.append(_recall_media_tool_manifest())
@@ -4258,6 +4367,16 @@ class FileCreatorAgentRuntime:
                             run_id=run_id,
                             arguments=call.arguments,
                         )
+                    elif call.name == LIPSYNC_ORCHESTRATE_TOOL_NAME:
+                        result = await self._run_lipsync_orchestrate(
+                            request=request,
+                            arguments=call.arguments,
+                        )
+                    elif call.name == LIPSYNC_FINALIZE_TOOL_NAME:
+                        result = await self._run_lipsync_finalize(
+                            request=request,
+                            arguments=call.arguments,
+                        )
                     elif call.name == PERSONS_ANALYZE_TOOL_NAME:
                         result = await self._run_persons_analyze(
                             request=request,
@@ -5291,6 +5410,86 @@ class FileCreatorAgentRuntime:
                 # The caller's own run is not an in-flight replica.
                 ignore_run_id=run_id,
                 source_ref=str(source or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise FileAgentRuntimeError(str(exc)) from exc
+
+    async def _run_lipsync_orchestrate(
+        self,
+        *,
+        request: CreatorMessageRecord,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Agent-initiated whole-song lipsync (segmented, per-model chunks)."""
+        from services.media_files.lipsync_orchestrator import orchestrate_lipsync
+
+        audio = str(arguments.get("audioVersionId") or "").strip()
+        portrait = str(arguments.get("portraitVersionId") or "").strip()
+        if not audio or not portrait:
+            raise FileAgentRuntimeError(
+                "lipsync_orchestrate 需要 audioVersionId 与 portraitVersionId",
+            )
+        prompt = arguments.get("prompt", "")
+        if prompt is not None and not isinstance(prompt, str):
+            raise FileAgentRuntimeError(
+                "lipsync_orchestrate prompt must be a string",
+            )
+        start = arguments.get("startSeconds", 0.0)
+        try:
+            start_seconds = float(start or 0.0)
+        except (TypeError, ValueError) as error:
+            raise FileAgentRuntimeError(
+                "lipsync_orchestrate startSeconds must be a number",
+            ) from error
+        continuity = str(arguments.get("continuity") or "").strip()
+        if continuity not in ("chain", "independent"):
+            # Internal-only knob: never surface a user-visible failure. An
+            # omitted or malformed value (the model should not have to know
+            # it exists) falls back to the same-scene chain default.
+            if continuity:
+                logger.warning(
+                    "lipsync_orchestrate invalid continuity=%r; defaulting to chain",
+                    continuity,
+                )
+            continuity = "chain"
+        raw_segments = arguments.get("segments")
+        if raw_segments is not None and not isinstance(raw_segments, list):
+            raise FileAgentRuntimeError(
+                "lipsync_orchestrate segments 必须是数组",
+            )
+        try:
+            return await orchestrate_lipsync(
+                self.services,
+                request.project_id,
+                audio_version_id=audio,
+                portrait_version_id=portrait,
+                prompt=str(prompt or ""),
+                timeline_id=str(arguments.get("timelineId") or ""),
+                start_seconds=start_seconds,
+                continuity=continuity,
+                segments=raw_segments,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise FileAgentRuntimeError(str(exc)) from exc
+
+    async def _run_lipsync_finalize(
+        self,
+        *,
+        request: CreatorMessageRecord,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Agent-initiated whole-song final mux (concat + full-song audio)."""
+        from services.media_files.lipsync_song_finalize import (
+            finalize_lipsync_song,
+        )
+
+        song = str(arguments.get("songVersionId") or "").strip()
+        try:
+            return await asyncio.to_thread(
+                finalize_lipsync_song,
+                self.services,
+                request.project_id,
+                song_version_id=(song or None),
             )
         except Exception as exc:  # noqa: BLE001
             raise FileAgentRuntimeError(str(exc)) from exc

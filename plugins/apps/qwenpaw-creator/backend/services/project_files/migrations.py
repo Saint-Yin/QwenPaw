@@ -824,6 +824,21 @@ def _migrate_v11_to_v12(document: dict[str, Any]) -> dict[str, Any]:
 PROJECT_MIGRATIONS[11] = _migrate_v11_to_v12
 
 
+def _migrate_v12_to_v13(document: dict[str, Any]) -> dict[str, Any]:
+    """v12 -> v13: add optional ``R2VCreation.driving_audio_version_id``.
+
+    The field is optional and defaults to None, so existing documents need no
+    data transform; the bump only records that writers may now carry the
+    口型对准 driving-audio reference.
+    """
+
+    document["schema_version"] = 13
+    return document
+
+
+PROJECT_MIGRATIONS[12] = _migrate_v12_to_v13
+
+
 def _repair_v9_missing_audio_roles(document: dict[str, Any]) -> dict[str, Any]:
     """Same-version repair: stamp audio roles on pre-merge v9 documents.
 

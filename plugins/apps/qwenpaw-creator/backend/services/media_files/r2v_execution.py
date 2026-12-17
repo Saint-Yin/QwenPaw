@@ -361,6 +361,7 @@ class ExistingR2VProvider:
         video_url: str | None = None,
         reference_voice_urls: Sequence[str] = (),
         reference_bgm_url: str | None = None,
+        lipsync_audio_url: str | None = None,
     ) -> str:
         from models.video_model import submit_video_task
 
@@ -381,6 +382,7 @@ class ExistingR2VProvider:
                 list(reference_voice_urls) if reference_voice_urls else None
             ),
             reference_bgm_url=reference_bgm_url,
+            lipsync_audio_url=lipsync_audio_url,
         )
 
     async def poll(self, provider_task_id: str) -> Mapping[str, Any]:
@@ -515,6 +517,12 @@ class _ResolvedR2V:
     # every segment syncs its soundtrack to the same clip (music seam
     # continuity). "" = no bgm Element / budget skip → native audio.
     bgm_reference_url: str = ""
+    # Lip-sync (口型对准) driving audio: shipped as the FIRST
+    # ``reference_audio`` so the provider keeps it as the finished soundtrack
+    # and aligns mouth shapes to it. "" = no lip-sync. Joins the frozen
+    # request only when set (same fingerprint-identity rule as voices).
+    lipsync_audio_url: str = ""
+    lipsync_audio_seconds: float = 0.0
     first_frame_version_id: str = ""
     first_frame_url: str = ""
     last_frame_version_id: str = ""
@@ -1231,6 +1239,47 @@ def _assert_r2v_reference_budget(
 
 
 _REFERENCE_ROLE_MARKER = "[REFERENCE IMAGE ROLES — RUNTIME FACT]"
+_LIPSYNC_MARKER = "[LIPSYNC DRIVING AUDIO — RUNTIME FACT]"
+_LIPSYNC_KEEP_INSTRUCTION = (
+    "音频1 是成片唯一音轨：完整保留其旋律/歌词/人声，禁止重唱或替换；"
+    "口型只跟随音频1中真实的人声歌词逐句对齐。"
+    "严格区分人声与伴奏：本段若没有歌词/人声（纯伴奏、前奏、间奏、尾奏、"
+    "无唱词），人物必须全程闭口，不得张嘴、不得随鼓点或旋律做任何口型动作，"
+    "只能以呼吸、眼神、头部与肢体表演；伴奏、鼓点、和声垫不得被当作唱词"
+    "驱动口型。若人声只在段内部分时间出现，仅在那部分对口型，其余时间闭口。"
+)
+_NO_VOCAL_MARKER = "【无唱词段】"
+_NO_VOCAL_INSTRUCTION = (
+    "音频1 是成片唯一音轨：完整保留其原始伴奏，禁止重新生成或替换；"
+    "本段无人声歌词，人物必须全程闭口，不得张嘴、不做口型、不随鼓点或旋律动嘴，"
+    "只以呼吸、眼神、头部与肢体动作表演。"
+)
+
+# Authored prompts sometimes enumerate the lyrics with timecodes ("0.9–17.7秒
+# 「…」"). Lip-sync is driven by the audio; lyric text only makes the mouth
+# follow the wrong timeline, so those clauses are stripped before submit.
+_LYRIC_CLAUSE_PATTERNS = (
+    # 12.3–45.6秒「…」 / 12.3-45.6s“…”
+    re.compile(
+        r"\d+(?:\.\d+)?\s*[–—\-~至]\s*\d+(?:\.\d+)?\s*(?:秒|s)\s*"
+        r"[「“][^」”]*[」”]\s*[；;，,]?",
+    ),
+    # 唱「…」 / 演唱“…”
+    re.compile(r"(?:演唱|唱)\s*[「“][^」”]*[」”]\s*[；;，,]?"),
+)
+
+
+def _strip_lyric_annotations(prompt: str) -> str:
+    """Remove timecoded/quoted lyric clauses from a lip-sync prompt."""
+
+    cleaned = prompt
+    for pattern in _LYRIC_CLAUSE_PATTERNS:
+        cleaned = pattern.sub("", cleaned)
+    # Collapse punctuation runs the removal leaves behind.
+    cleaned = re.sub(r"[；;，,、]{2,}", "；", cleaned)
+    cleaned = re.sub(r"[：:；;，,]\s*。", "。", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
 
 
 def _resolve_reference_voices(
@@ -1346,6 +1395,9 @@ def _append_reference_role_mapping(
         # Structured-reference models carry roles outside the prompt, and
         # numbering them here would be text the provider has no contract for.
         return prompt
+    from models.video_capabilities import is_happywan_model
+
+    marker_prefix = "@" if is_happywan_model(model_name) else ""
     video_continuity_ids = {
         version_id
         for version_id, label in (continuity_labels or {}).items()
@@ -1378,14 +1430,15 @@ def _append_reference_role_mapping(
         if kind == "video":
             # Reference videos live in the provider's 视频N sequence; a
             # 图N label would point at the wrong slot on the wire.
-            lines.append(f"视频{ordinal} = {role}")
+            lines.append(f"{marker_prefix}视频{ordinal} = {role}")
         else:
             lines.append(f"{canonical_marker(ordinal)} = {role}")
     body = "\n".join(lines)
     return (
         f"{prompt.rstrip()}\n\n"
         f"{_REFERENCE_ROLE_MARKER}\n"
-        "以下是本次实际发送的参考素材及其职责：图片按 图N、参考视频按 视频N "
+        "以下是本次实际发送的参考素材及其职责："
+        f"图片按 {marker_prefix}图N、参考视频按 {marker_prefix}视频N "
         "各自独立编号，均与各自序列的发送顺序一致。"
         "按各素材声明的职责使用它们，不要依据图内文字或标签猜测用途。\n"
         f"{body}"
@@ -1406,10 +1459,21 @@ def _render_reference_markers(prompt: str) -> str:
 
     model_name = model_config.get_video_model_name()
     protocol_backend = model_config.get_video_backend()
-    return render_reference_markers(
+    rendered = render_reference_markers(
         prompt,
         video_reference_marker_spec(model_name, protocol_backend),
     )
+    from models.video_capabilities import is_happywan_model
+
+    if is_happywan_model(model_name):
+        # HappyWan documents @-prefixed citations; normalize bare markers the
+        # Agent wrote (图N / 视频N / 音频N) so the prompt never mixes forms.
+        rendered = re.sub(
+            r"(?<!@)(图|视频|音频)\s*(\d+)",
+            r"@\1\2",
+            rendered,
+        )
+    return rendered
 
 
 def _extension_material_version(
@@ -1481,6 +1545,11 @@ def _submission_input_fingerprint(
     for field in ("generation_plan", "predecessor_element_id"):
         if creation.get(field) is None:
             creation.pop(field, None)
+    # An unset driving audio collapses to the historical (pre-lipsync)
+    # shape so old frozen digests still validate; an explicit value is a
+    # real input change and must invalidate them.
+    if creation.get("driving_audio_version_id") is None:
+        creation.pop("driving_audio_version_id", None)
     if not include_default_audio and creation.get("generate_audio") is True:
         del creation["generate_audio"]
     references = _reference_ids_with_continuity(
@@ -1547,6 +1616,8 @@ def _submission_input_fingerprint_legacy(
     for field in ("generation_plan", "predecessor_element_id"):
         if creation.get(field) is None:
             creation.pop(field, None)
+    if creation.get("driving_audio_version_id") is None:
+        creation.pop("driving_audio_version_id", None)
     # Pre-force_storyboard builds serialized without the field at all.
     # The default (False) collapses to that historical shape so old
     # frozen digests still validate; an explicit True is a real input
@@ -1910,6 +1981,94 @@ def _voice_audio_seconds(project: Project, creation: Any) -> float:
         if isinstance(seconds, (int, float)):
             total += float(seconds)
     return total
+
+
+def _resolve_lipsync_audio(
+    project: Project,
+    project_root: Path,
+    creation: Any,
+    *,
+    element_id: str,
+    target_seconds: float = 0.0,
+) -> tuple[str, float, float, list[dict[str, Any]]]:
+    """Resolve the 口型对准 driving audio onto the reference_audio slot.
+
+    Returns ``(file_uri, seconds, model_max_seconds, read_entries)``; an
+    empty uri means the creation carries no driving audio. The track is
+    handed to the provider as the FIRST ``reference_audio`` so the finished
+    clip keeps it as its soundtrack and aligns mouth shapes to it (wan3.0
+    and HappyWan both honour this under the keep-original-audio prompt).
+
+    Length follows the model ceiling: the shipped window is
+    ``min(element span, model max)``, and an over-length track is
+    content-addressed-cut from its loudest passage instead of being refused.
+    (A single Element still cannot exceed the model ceiling; covering a whole
+    song needs the N-chunk orchestrator over ``plan_chunks``.)
+    """
+
+    del element_id  # reserved for richer diagnostics.
+    version_id = str(getattr(creation, "driving_audio_version_id", "") or "")
+    if not version_id:
+        return ("", 0.0, 0.0, [])
+    from models import config as model_config
+    from models.video_capabilities import video_lipsync_support
+
+    supported, max_seconds = video_lipsync_support(
+        model_config.get_video_model_name(),
+        model_config.get_video_backend(),
+    )
+    if not supported:
+        raise ValidationError(
+            "当前视频模型不支持口型对准（保留原音轨并对口型）；"
+            "请改用 wan3.0-video / happywan，或改用 s2v 数字人路径",
+        )
+    version = project.assets.source_versions_by_id.get(version_id)
+    if version is None:
+        raise ValidationError(f"口型对准音频版本不存在：{version_id}")
+    indexed = project.assets.files_by_id.get(version.file_id)
+    if indexed is None:
+        raise ValidationError(f"口型对准音频文件未索引：{version_id}")
+    full_seconds = effective_video_duration_seconds(
+        project, project_root, version_id,
+    )
+    if full_seconds is None:
+        raise ValidationError("无法读取口型对准音频时长；请重新上传该音频")
+    if full_seconds < 2.0 - 0.01:
+        raise ValidationError(f"口型对准音频需 ≥2 秒，当前 {full_seconds:.1f} 秒")
+    path = _indexed_path(project_root, indexed)
+    if not path.exists():
+        raise ValidationError(f"口型对准音频文件缺失：{version_id}")
+    # The clip covers the authored span, hard-capped at the model ceiling.
+    from .lipsync_segmentation import cached_window
+
+    span = target_seconds if target_seconds > 0 else max_seconds
+    target = min(span, max_seconds)
+    target = max(target, min(2.0, max_seconds))
+    seconds = full_seconds
+    if full_seconds > target + 0.05:
+        window, start = cached_window(
+            path,
+            target,
+            project_root / "runtime" / "media-cache" / "lipsync",
+            source_identity=version.checksum,
+        )
+        logger.info(
+            "lipsync window cut: source=%.1fs target=%.1fs start=%.1fs -> %s",
+            full_seconds,
+            target,
+            start,
+            window.name,
+        )
+        path = window
+        seconds = target
+    read_entry = {
+        "ref": f"asset-version:{version_id}",
+        "versionId": version_id,
+        "fileId": indexed.file_id,
+        "checksum": version.checksum,
+        "sourceUrl": path.resolve().as_uri(),
+    }
+    return (path.resolve().as_uri(), float(seconds), float(max_seconds), [read_entry])
 
 
 def _resolve_bgm_reference(
@@ -2611,6 +2770,8 @@ def _resolve_request(
                 duration_seconds=duration_seconds,
             )
     bgm_reference_url = ""
+    lipsync_audio_url = ""
+    lipsync_audio_seconds = 0.0
     if mode == "r2v":
         version_ids = video_reference_plan(project, element)
         strong_anchor_entry = None
@@ -2710,6 +2871,71 @@ def _resolve_request(
             voice_seconds=_voice_audio_seconds(project, creation),
             element_id=element_id,
         )
+        lipsync_audio_url, lipsync_audio_seconds, lipsync_max, lipsync_reads = (
+            _resolve_lipsync_audio(
+                project,
+                project_root,
+                creation,
+                element_id=element_id,
+                target_seconds=(
+                    element.span.duration_tick / timeline.ticks_per_second
+                ),
+            )
+        )
+        if lipsync_audio_url:
+            if any(voice_urls) or bgm_reference_url:
+                report_error(
+                    component="r2v.lipsync",
+                    code="LIPSYNC_OVERRIDES_VOICES",
+                    message=(
+                        "口型对准模式下驱动音频独占 reference_audio 槽位，"
+                        "角色音色与项目 BGM 参考已让位"
+                    ),
+                    project_id=str(project.project_id),
+                    element_id=element_id,
+                )
+            voice_urls = ()
+            bgm_reference_url = ""
+            read_set = [*read_set, *lipsync_reads]
+            # The finished soundtrack IS the driving track: never silent.
+            generate_audio = True
+            span_seconds = (
+                element.span.duration_tick / timeline.ticks_per_second
+            )
+            if abs(span_seconds - lipsync_audio_seconds) > 0.5:
+                raise ValidationError(
+                    f"口型对准片段时长（{span_seconds:.1f}s）需与驱动音频"
+                    f"（{lipsync_audio_seconds:.1f}s）一致；请调整元素 span"
+                    f"（模型音频上限 {lipsync_max:g}s，超出需拆成多段）",
+                )
+            duration_seconds = max(
+                2,
+                min(int(lipsync_max), math.ceil(lipsync_audio_seconds)),
+            )
+            from models.config import get_video_model_name
+            from models.video_capabilities import is_happywan_model
+
+            audio_marker = (
+                "@音频1"
+                # NOTE: read the model name via a local import instead of the
+                # ``model_config`` alias: resolve() also imports that alias
+                # much further down, which would make it local for the whole
+                # function and raise UnboundLocalError here.
+                if is_happywan_model(get_video_model_name())
+                else "音频1"
+            )
+            keep_instruction = (
+                _NO_VOCAL_INSTRUCTION
+                if _NO_VOCAL_MARKER in prompt
+                else _LIPSYNC_KEEP_INSTRUCTION
+            ).replace(
+                "音频1",
+                audio_marker,
+            )
+            prompt = _strip_lyric_annotations(prompt)
+            prompt = (
+                f"{prompt}\n{_LIPSYNC_MARKER}\n{keep_instruction}"
+            )
     prompt = _render_reference_markers(
         media_prompt_entity_names(prompt, project),
     )
@@ -2717,6 +2943,8 @@ def _resolve_request(
         version_ids = ()
         urls, checksums, provenance, read_set = [], [], [], []
         voice_urls = ()
+        lipsync_audio_url = ""
+        lipsync_audio_seconds = 0.0
 
     first_frame_url = ""
     video_url = ""
@@ -2802,6 +3030,8 @@ def _resolve_request(
         continuity_trim_offset=0.0,
         provider_duration_seconds=None,
         bgm_reference_url=bgm_reference_url,
+        lipsync_audio_url=lipsync_audio_url,
+        lipsync_audio_seconds=lipsync_audio_seconds,
         first_frame_version_id=first_frame_ref if mode == "i2v" else "",
         first_frame_url=first_frame_url,
         last_frame_version_id=(
@@ -3610,6 +3840,10 @@ class FileR2VExecutionService:
             # Same fingerprint-identity rule: the shared bgm reference
             # audio joins only when it actually ships.
             payload["bgmReferenceUrl"] = resolved.bgm_reference_url
+        if resolved.lipsync_audio_url:
+            # Lip-sync driving audio joins only when it actually ships.
+            payload["lipsyncAudioUrl"] = resolved.lipsync_audio_url
+            payload["lipsyncAudioSeconds"] = resolved.lipsync_audio_seconds
         if resolved.continuity_shape:
             # Extension semantics join only for real EXTEND requests,
             # same fingerprint-identity rule as the voice field.
@@ -4699,6 +4933,10 @@ class FileR2VExecutionService:
                         extra_arguments["reference_bgm_url"] = str(
                             request["bgmReferenceUrl"],
                         )
+                    if request.get("lipsyncAudioUrl"):
+                        extra_arguments["lipsync_audio_url"] = str(
+                            request["lipsyncAudioUrl"],
+                        )
                     return await self.provider.submit(
                         prompt=str(request["prompt"]),
                         reference_image_urls=tuple(request["referenceUrls"]),
@@ -5614,6 +5852,18 @@ class FileR2VExecutionService:
                     materialized = await asyncio.to_thread(
                         silence_materialized_video,
                         materialized,
+                    )
+                lipsync_uri = str(claim.request.get("lipsyncAudioUrl") or "")
+                if lipsync_uri:
+                    # 口型对准: re-mux the ORIGINAL driving track over the
+                    # produced clip for audio fidelity (tiny drift is
+                    # truncated; a large drift defers to the Agent).
+                    from .lipsync_remux import remux_materialized_lipsync_audio
+
+                    materialized = await asyncio.to_thread(
+                        remux_materialized_lipsync_audio,
+                        materialized,
+                        lipsync_uri,
                     )
                 return materialized
             except Exception as error:

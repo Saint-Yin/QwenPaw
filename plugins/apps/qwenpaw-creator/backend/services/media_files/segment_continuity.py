@@ -67,10 +67,11 @@ _PRUNE_GRACE_SECONDS = 30 * 60
 # registry from pinning directories forever.
 _INFLIGHT_TTL_SECONDS = 6 * 60 * 60
 _INFLIGHT_MAX_ITEMS = 512
-# ffmpeg -sseof seeks relative to the container end; the epsilon keeps the
-# probe off the last GOP boundary on VFR sources without drifting back a
-# full second.
-_LAST_FRAME_SEEK_OFFSET = -0.1
+# ffmpeg -sseof seeks relative to the container end. A 1s window (with
+# ``-update 1`` and no ``-frames:v``) both guarantees frames exist inside the
+# window and still lands on the true last frame; a tight epsilon like -0.1
+# could seek past the final decodable frame and produce an empty output.
+_LAST_FRAME_SEEK_OFFSET = -1.0
 _FFMPEG_TIMEOUT_SECONDS = 120
 _VIDEO_CONTINUATION_CREATIONS = (R2VCreation, I2VCreation)
 
@@ -351,8 +352,11 @@ def _extract_last_frame(
             os.fspath(source),
             "-map",
             "v:0",
-            "-frames:v",
-            "1",
+            # No ``-frames:v 1``: with ``-update 1`` every decoded frame in the
+            # seek window overwrites the output, so the file ends up as the
+            # TRUE last frame. ``-frames:v 1`` would instead capture the first
+            # frame of the window (~1s early), and a tight ``-sseof`` (e.g.
+            # -0.1) can land past the final decodable frame and emit nothing.
             "-update",
             "1",
             os.fspath(out_path),
@@ -362,7 +366,9 @@ def _extract_last_frame(
     if result.returncode != 0 or not out_path.exists():
         raise RuntimeError(
             "末帧抽取失败: "
-            + (result.stderr.strip()[:400] or result.stdout.strip()[:400]),
+            # Tail, not head: ffmpeg prints its version banner first, so the
+            # first 400 chars hide the actual error.
+            + (result.stderr.strip() or result.stdout.strip())[-400:],
         )
 
 

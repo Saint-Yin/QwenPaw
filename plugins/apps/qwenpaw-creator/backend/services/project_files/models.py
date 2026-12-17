@@ -31,7 +31,7 @@ from pydantic import (
     model_validator,
 )
 
-CURRENT_PROJECT_SCHEMA_VERSION = 12
+CURRENT_PROJECT_SCHEMA_VERSION = 13
 DEFAULT_TIMELINE_ID = "timeline:main"
 DEFAULT_TIMELINE_TICKS_PER_SECOND = 1_000
 
@@ -964,6 +964,10 @@ class R2VCreation(StrictModel):
     )
     prompt_sync: R2VPromptSync | None = None
     video_reference_version_ids: list[EntityId] = Field(default_factory=list)
+    # Exact audio version that drives lip-sync (口型对准): the provider keeps
+    # this track as the finished soundtrack and aligns mouth shapes to it.
+    # Mirrors S2VCreation.audio_version_id semantics; None = no lip-sync.
+    driving_audio_version_id: EntityId | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1613,7 +1617,7 @@ class LinearPresentation(StrictModel):
 
 
 class Project(StrictModel):
-    schema_version: Literal[10, 11, 12] = CURRENT_PROJECT_SCHEMA_VERSION
+    schema_version: Literal[10, 11, 12, 13] = CURRENT_PROJECT_SCHEMA_VERSION
     project_id: EntityId
     generation: int = Field(default=0, ge=0)
     created_at: UtcDateTime
@@ -1966,6 +1970,13 @@ class Project(StrictModel):
                     creation.video_reference_version_ids,
                     "video reference",
                 )
+                if creation.driving_audio_version_id is not None:
+                    _require_version_refs(
+                        source_versions,
+                        artifact_versions,
+                        [creation.driving_audio_version_id],
+                        "lipsync driving audio",
+                    )
                 _validate_visual_refs(creation, visual_ids)
                 for lineup_ref in creation.cast_lineup_refs:
                     if lineup_ref not in self.visual.cast_lineups.items:
@@ -2313,17 +2324,37 @@ def _validate_narration_overlap(
     for timeline in timelines.items.values():
         voiced_spans: list[tuple[str, TimelineSpan]] = []
         narration_spans: list[tuple[str, TimelineSpan]] = []
+        lipsync_spans: list[tuple[str, TimelineSpan]] = []
         for element_id, element in timeline.elements_by_id.items():
             if not element.enabled:
                 continue
             creation = element.creation
             if isinstance(creation, S2VCreation):
                 voiced_spans.append((element_id, element.span))
+            elif isinstance(creation, R2VCreation) and (
+                creation.driving_audio_version_id is not None
+            ):
+                # 口型对准 clips carry their driving track as the finished
+                # soundtrack, so they voice their span exactly like S2V.
+                voiced_spans.append((element_id, element.span))
+                lipsync_spans.append((element_id, element.span))
             elif (
                 isinstance(creation, AudioCreation)
                 and creation.role == "narration"
             ):
                 narration_spans.append((element_id, element.span))
+        # Whole-song 口型对准 places N sequential lip-sync Elements on one
+        # timeline; what is forbidden is two driving tracks sounding at once,
+        # i.e. overlapping lip-sync spans, not the count itself.
+        for index, (element_id, span) in enumerate(lipsync_spans):
+            for other_id, other_span in lipsync_spans[index + 1 :]:
+                if span.overlaps(other_span):
+                    raise ValueError(
+                        f"lip-sync element {element_id} overlaps lip-sync "
+                        f"{other_id} on [{span.start_tick}, {span.end_tick}): "
+                        "two driving tracks would sound at once; keep 口型对准 "
+                        "segments sequential (end-to-end) on the timeline",
+                    )
         for element_id, span in narration_spans:
             for voiced_id, voiced_span in voiced_spans:
                 if span.overlaps(voiced_span):
@@ -2345,6 +2376,24 @@ def _validate_narration_overlap(
                         "once (double voice); re-voice a segment by "
                         "rebinding or deleting the original Element, not "
                         "by adding a second narration",
+                    )
+        # Any audio element (narration/bgm/sfx) over a lip-sync span would
+        # double the soundtrack: the clip already ships the driving track.
+        for element_id, element in timeline.elements_by_id.items():
+            if not element.enabled:
+                continue
+            creation = element.creation
+            if not isinstance(creation, AudioCreation):
+                continue
+            for lipsync_id, lipsync_span in lipsync_spans:
+                if element.span.overlaps(lipsync_span):
+                    raise ValueError(
+                        f"audio element {element_id} (role={creation.role}) "
+                        "overlaps the lip-sync interval "
+                        f"[{lipsync_span.start_tick}, "
+                        f"{lipsync_span.end_tick}) of element {lipsync_id}: "
+                        "口型对准片段自带驱动音轨，禁止叠加旁白/BGM/音效; "
+                        "move or disable the audio element",
                     )
 
 

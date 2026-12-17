@@ -718,6 +718,7 @@ async def submit_video_task(
     video_url: Optional[str] = None,
     reference_voice_urls: Optional[list[str]] = None,
     reference_bgm_url: Optional[str] = None,
+    lipsync_audio_url: Optional[str] = None,
     preserve_reference_slots: bool = False,
 ) -> str:
     """Submit a video generation task and return its task_id.
@@ -733,10 +734,18 @@ async def submit_video_task(
     audio reference input (wan2.7 ``media[].reference_voice``, wan3.0
     ``reference_audio`` entries, Seedance 2.x ``audio_url`` content) and
     silently ignored elsewhere.
+
+    ``lipsync_audio_url`` (口型对准) ships the driving track as the FIRST
+    ``reference_audio`` so wan3.0/HappyWan keep it as the finished
+    soundtrack and align mouth shapes to it; forces ``generate_audio``.
     """
     api_key = model_config.get_video_api_key()
     model_name = model_config.get_video_model_name()
     protocol_backend = model_config.get_video_backend()
+    lipsync_url = (lipsync_audio_url or "").strip()
+    if lipsync_url:
+        # The finished soundtrack IS the driving track; silence is invalid.
+        generate_audio = True
     # SGLang serves without authentication unless started with --api-key.
     if not api_key and protocol_backend != "minimax_sglang":
         raise ModelError(
@@ -1072,6 +1081,32 @@ async def submit_video_task(
                 elif voice_url not in standalone_voices:
                     standalone_voices.append(voice_url)
             media.append(entry)
+        if lipsync_url and uses_wan3_contract(effective_model):
+            # 口型对准: the driving track rides as the FIRST reference_audio
+            # so its 音频N ordinal is 1 and the provider keeps it as the
+            # finished soundtrack. Inserted before any voice/bgm audio.
+            resolved_lipsync, lipsync_kind = (
+                await _resolve_reference_media_url(lipsync_url, upload_backend)
+            )
+            if lipsync_kind != "audio":
+                raise ModelError(
+                    "lipsync driving audio must be an audio file: "
+                    f"{lipsync_url[:120]}",
+                    model_name=effective_model,
+                    retryable=False,
+                )
+            first_audio = next(
+                (
+                    i
+                    for i, item in enumerate(media)
+                    if item.get("type") == "reference_audio"
+                ),
+                len(media),
+            )
+            media.insert(
+                first_audio,
+                {"type": "reference_audio", "url": resolved_lipsync},
+            )
         if voice_shape == REFERENCE_VOICE_STANDALONE and standalone_voices:
             if len(standalone_voices) > voice_budget:
                 raise ModelError(
@@ -1125,6 +1160,9 @@ async def submit_video_task(
             if uses_wan3_contract(effective_model):
                 # Standalone audio loses the per-image attachment used by
                 # Wan2.7. Restore its meaning using the actual wire order.
+                marker_prefix = (
+                    "@" if is_happywan_model(effective_model) else ""
+                )
                 mappings = []
                 ordinals = {"reference_image": 0, "reference_video": 0}
                 for index, (_reference_url, item) in enumerate(
@@ -1132,12 +1170,17 @@ async def submit_video_task(
                 ):
                     kind = item["type"]
                     ordinals[kind] += 1
-                    label = "图" if kind == "reference_image" else "视频"
+                    label = (
+                        f"{marker_prefix}图"
+                        if kind == "reference_image"
+                        else f"{marker_prefix}视频"
+                    )
                     voice_url = slot_voices[index]
                     if voice_url in standalone_voices:
                         audio_index = standalone_voices.index(voice_url) + 1
                         mappings.append(
-                            f"{label}{ordinals[kind]}中的角色使用音频{audio_index}的音色",
+                            f"{label}{ordinals[kind]}中的角色使用"
+                            f"{marker_prefix}音频{audio_index}的音色",
                         )
                 prompt += (
                     "\n\n角色参考音色对应关系（按本次实际发送顺序）："
@@ -1177,8 +1220,9 @@ async def submit_video_task(
                     for item in media
                     if item.get("type") == "reference_audio"
                 )
+                bgm_prefix = "@" if is_happywan_model(effective_model) else ""
                 prompt += (
-                    f"\n音频{audio_count} 为本片段背景音乐参考：生成配乐"
+                    f"\n{bgm_prefix}音频{audio_count} 为本片段背景音乐参考：生成配乐"
                     "与其风格、调性和节奏保持一致并全段连续，不另起新配乐。"
                 )
 

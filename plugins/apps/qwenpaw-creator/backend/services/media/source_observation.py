@@ -413,6 +413,46 @@ def resolve_local_source_media(
     )
 
 
+def require_video_stream_media(
+    services: Any,
+    project_id: str,
+    logical_asset_id: str,
+    tool_name: str,
+) -> None:
+    """Reject frame-based tools for sources without a video stream.
+
+    Pure audio / image / document sources make ``observe_source_clip`` and
+    ``read_source_video`` fail deep inside ffmpeg ("Output file does not
+    contain any stream") only after the model already spent a whole turn
+    building the call. Fail fast here and point at the right tool instead.
+    """
+
+    snapshot = services.projects.read(project_id)
+    source = next(
+        (
+            item
+            for item in snapshot.project.sources.sources.items.values()
+            if item.logical_asset_id == logical_asset_id
+        ),
+        None,
+    )
+    if source is None:
+        raise ValidationError(f"unknown source asset: {logical_asset_id}")
+    version = snapshot.project.assets.source_versions_by_id.get(
+        source.selected_asset_version_id,
+    )
+    kind = getattr(version, "media_kind", None) if version is not None else None
+    # Fail open on unknown/missing metadata (older records, partial fakes):
+    # only a KNOWN non-video kind is blocked, so the guard never turns a
+    # legitimate video observation into a hard error.
+    if kind not in (None, "", "video"):
+        raise ValidationError(
+            f"{tool_name} 需要含视频流的素材；当前 mediaKind={kind}，"
+            "纯音频/图片/文档没有视频流，请改用 transcribe_source_audio / "
+            "read_document 等对应工具",
+        )
+
+
 class SourceObservationService:
     """Owns observe-clip task scheduling for one runtime root."""
 
@@ -469,6 +509,13 @@ class SourceObservationService:
             self._resolve_local_media,
             project_id,
             logical_asset_id,
+        )
+        await asyncio.to_thread(
+            require_video_stream_media,
+            self.services,
+            project_id,
+            logical_asset_id,
+            "observe_source_clip",
         )
         task = await asyncio.to_thread(
             self._admit_sync,

@@ -781,6 +781,40 @@ def video_reference_voice_support(  # pylint: disable=too-many-return-statements
     return None
 
 
+# Lip-sync (口型对准) driving-audio ceilings per family: the driving track
+# rides as a ``reference_audio`` entry, so its length is bounded by the
+# family's documented reference-audio total budget.
+WAN_30_LIPSYNC_MAX_SECONDS = 15.0
+HAPPYWAN_LIPSYNC_MAX_SECONDS = 45.0
+
+
+def video_lipsync_support(
+    model_name: str,
+    protocol_backend: str | None = None,
+) -> tuple[bool, float]:
+    """Return ``(supported, max_driving_seconds)`` for 口型对准.
+
+    True only for families whose all-in-one reference contract keeps the
+    driving ``reference_audio`` as the finished soundtrack and aligns mouth
+    shapes to it (validated: wan3.0 ~0.95 waveform correlation with a
+    sub-second offset, HappyWan ~0.97 at zero lag, both under an explicit
+    keep-original-audio prompt). Everything else regenerates its own
+    vocals, so lip-sync is unavailable and callers must refuse rather than
+    silently ship a re-sung clip. ``s2v`` is a separate provider path and is
+    not reported here.
+    """
+
+    del protocol_backend  # gateway aliases keep the same model_id contract.
+    name = (model_name or "").strip()
+    if not name:
+        return (False, 0.0)
+    if is_wan3_video_model(name):
+        return (True, WAN_30_LIPSYNC_MAX_SECONDS)
+    if is_happywan_model(name):
+        return (True, HAPPYWAN_LIPSYNC_MAX_SECONDS)
+    return (False, 0.0)
+
+
 def is_happyhorse_model(model_name: str) -> bool:
     """True when the configured video model is a Bailian HappyHorse model."""
 
@@ -1638,6 +1672,18 @@ def _image_reference_marker_spec(
     is_chinese = language.strip().casefold().startswith("zh")
     if is_happyhorse_model(normalized):
         return (re.compile(r"\[Image\s+(\d+)\]"), "[Image {index}]")
+    if is_happywan_model(normalized):
+        # HappyWan documents the @-prefixed citation form: @图1 / @视频1 /
+        # @音频1 (or @Image1 / @Video1 / @Audio1). Wan3.0 documents the bare
+        # 图N form, so the two families must not share one template.
+        return (
+            (
+                re.compile(r"@?图\s*(\d+)")
+                if is_chinese
+                else re.compile(r"@?\bImage\s*(\d+)\b", re.IGNORECASE)
+            ),
+            "@图{index}" if is_chinese else "@Image{index}",
+        )
     if uses_wan3_contract(normalized) or (
         backend == "wan" and _WAN_27_MODEL_PATTERN.fullmatch(normalized)
     ):
@@ -2025,6 +2071,10 @@ def video_model_capability_payload(
 
     capability = video_model_capability(model_name, protocol_backend)
     modes = sorted(capability.supported_modes, key=VIDEO_MODES.index)
+    lipsync_supported, lipsync_max = video_lipsync_support(
+        capability.model,
+        capability.backend,
+    )
     return {
         "provider": capability.backend,
         "model": capability.model,
@@ -2040,6 +2090,11 @@ def video_model_capability_payload(
         },
         "derivesModeModel": capability.derives_mode_model,
         "documentationUrl": capability.documentation_url,
+        # 口型对准 (keep-original-audio lip-sync): whether the reference
+        # contract keeps a driving reference_audio as the finished
+        # soundtrack, and its per-clip ceiling in seconds.
+        "lipsyncSupported": lipsync_supported,
+        "lipsyncMaxSeconds": lipsync_max,
         # Which credential the runtime will actually attach. The settings
         # panel used to re-derive this from its own protocol regex and got
         # it backwards for custom endpoints.
@@ -2058,6 +2113,7 @@ __all__ = [
     "HAPPYHORSE_VIDEO_EDIT_MAX_INPUT_SECONDS",
     "HAPPYHORSE_VIDEO_EDIT_MAX_REFERENCE_IMAGES",
     "HAPPYHORSE_VIDEO_EDIT_MIN_INPUT_SECONDS",
+    "HAPPYWAN_LIPSYNC_MAX_SECONDS",
     "KLING_FEATURE_VIDEO_MAX_DURATION_SECONDS",
     "KLING_MAX_DURATION_SECONDS",
     "KLING_MAX_PROMPT_CHARS",
@@ -2089,6 +2145,7 @@ __all__ = [
     "VIDEO_MODES",
     "WAN_30_MAX_DURATION_SECONDS",
     "WAN_30_MAX_REFERENCE_VIDEO_SECONDS",
+    "WAN_30_LIPSYNC_MAX_SECONDS",
     "WAN_30_MIN_DURATION_SECONDS",
     "WAN_30_RATIOS",
     "WAN_30_RESOLUTIONS",
@@ -2116,6 +2173,7 @@ __all__ = [
     "video_reference_marker_spec",
     "video_prompt_image_reference_markers",
     "video_reference_capability",
+    "video_lipsync_support",
     "video_prompt_storyboard_reference_violation",
     "video_reference_violation",
 ]

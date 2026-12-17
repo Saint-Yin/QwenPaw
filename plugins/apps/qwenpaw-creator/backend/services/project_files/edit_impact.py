@@ -239,6 +239,7 @@ _R2V_VIDEO_ONLY_FIELDS = {
     "generate_audio",
     "video_reference_version_ids",
     "generation_plan",
+    "driving_audio_version_id",
 }
 _EDIT_METADATA_FIELDS = {"intent", "reason"}
 _OVERLAY_GENERATION_INPUT_FIELDS = {

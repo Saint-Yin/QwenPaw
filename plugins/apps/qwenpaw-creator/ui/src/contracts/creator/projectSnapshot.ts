@@ -254,6 +254,8 @@ export interface R2VCreationDocument extends ProjectJsonRecord {
   video_prompt: string;
   generate_audio?: boolean;
   video_reference_version_ids: string[];
+  /** 口型对准 driving audio (exact version id); wan3.0 ≤15s, happywan ≤45s. */
+  driving_audio_version_id?: string | null;
   /** Server-owned provenance. Presentation consumes the prompt-sync API. */
   prompt_sync?: {
     contract_version: 2;

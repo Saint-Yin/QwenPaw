@@ -27,7 +27,10 @@ from uuid import NAMESPACE_URL, uuid5
 from domain.enums import TaskKind, TaskStatus
 from domain.errors import ValidationError
 from models import config as model_config
-from services.media.source_observation import resolve_local_source_media
+from services.media.source_observation import (
+    resolve_local_source_media,
+    require_video_stream_media,
+)
 from services.runtime_files.errors import RecordNotFoundError
 from services.runtime_files.execution_models import (
     TaskAttemptStatus,
@@ -335,6 +338,13 @@ class SourceVideoReaderService:
             self.executions,
             project_id,
             logical_asset_id,
+        )
+        await asyncio.to_thread(
+            require_video_stream_media,
+            self.services,
+            project_id,
+            logical_asset_id,
+            "read_source_video",
         )
         task = await asyncio.to_thread(
             self._admit_sync,

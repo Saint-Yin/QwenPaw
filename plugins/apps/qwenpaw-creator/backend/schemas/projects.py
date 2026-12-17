@@ -128,6 +128,10 @@ class ProjectCreateRequest(StrictModel):
         alias="executionPreauthorization",
     )
     initial_goal: str | None = Field(None, alias="initialGoal", min_length=1)
+    # Backward-compat: a previously deployed UI sends ``nameSource`` (project
+    # name provenance). It carries no runtime meaning here, so accept and
+    # ignore it instead of failing the whole create with extra_forbidden.
+    name_source: str | None = Field(None, alias="nameSource")
 
     @field_validator("initial_goal")
     @classmethod

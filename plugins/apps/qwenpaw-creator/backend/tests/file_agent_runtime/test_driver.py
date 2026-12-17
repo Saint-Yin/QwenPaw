@@ -636,6 +636,8 @@ def _edit_client(*, description: str):
             "request_workgraph_execution",
             "replica_orchestrate",
             "analyze_persons",
+            "lipsync_orchestrate",
+            "lipsync_finalize",
         }
         # The role prompt and static Pydantic schema form one stable system
         # prompt.

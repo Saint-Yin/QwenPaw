@@ -908,6 +908,15 @@ class ProjectStore:
                                 detachable=True,
                             ),
                         )
+                    if creation.driving_audio_version_id == version_id:
+                        references.append(
+                            _timeline_reference_record(
+                                timeline,
+                                element,
+                                "r2v-lipsync-audio",
+                                detachable=True,
+                            ),
+                        )
                 # I2VCreation reference
                 elif isinstance(creation, I2VCreation):
                     if creation.first_frame_version_id == version_id:
@@ -1148,6 +1157,10 @@ class ProjectStore:
                             field_name: [r for r in refs if r != version_id],
                         },
                     )
+            if creation.driving_audio_version_id == version_id:
+                creation = creation.model_copy(
+                    update={"driving_audio_version_id": None},
+                )
         elif isinstance(creation, I2VCreation):
             if creation.first_frame_version_id == version_id:
                 creation = creation.model_copy(

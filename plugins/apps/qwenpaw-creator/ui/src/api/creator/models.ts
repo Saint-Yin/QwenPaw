@@ -87,6 +87,9 @@ export interface VideoModelCapabilities {
    * back to its own protocol rule.
    */
   reuseLlmKeySupported?: boolean;
+  /** 口型对准 (keep-original-audio lip-sync) support + per-clip ceiling (s). */
+  lipsyncSupported?: boolean;
+  lipsyncMaxSeconds?: number;
 }
 
 /** Backend-owned exact capability lookup; performs no provider request. */

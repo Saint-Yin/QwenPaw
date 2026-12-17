@@ -351,6 +351,12 @@ export function authorizationParameterSummary(
         : i18n.t("executionAuth.withoutAudio"),
     );
   }
+  if (
+    typeof parameters.lipsyncAudioUrl === "string" &&
+    parameters.lipsyncAudioUrl !== ""
+  ) {
+    parts.push(i18n.t("executionAuth.lipsync"));
+  }
   return parts.join(" · ");
 }
 

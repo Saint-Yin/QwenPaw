@@ -3522,6 +3522,32 @@ export default function ModelConfigModal({ open, onClose }: Props) {
                 {t(VIDEO_MODE_LABEL_KEYS[mode] ?? mode)}
               </span>
             ))}
+            {!videoCapabilitiesLoading &&
+              videoCapabilities?.lipsyncSupported === true && (
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    padding: "2px 9px",
+                    borderRadius: 9,
+                    fontWeight: 500,
+                    background: "var(--color-success-soft)",
+                    color: "var(--color-success)",
+                  }}
+                >
+                  {t("modelConfig.lipsyncSupported")}
+                  {typeof videoCapabilities.lipsyncMaxSeconds === "number"
+                    ? ` ≤${videoCapabilities.lipsyncMaxSeconds}s`
+                    : ""}
+                </span>
+              )}
+            {!videoCapabilitiesLoading &&
+              videoCapabilities?.lipsyncSupported === false && (
+                <span
+                  style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}
+                >
+                  {t("modelConfig.lipsyncUnsupported")}
+                </span>
+              )}
             {videoCapabilitiesLoading && (
               <span
                 style={{ fontSize: 11, color: "var(--color-text-tertiary)" }}
